@@ -70,6 +70,7 @@ param(
 
     [string]   $Restore,
     [string]   $ApplyPlan,
+    [switch]   $Screens,
     [switch]   $ListBackups,
     [string]   $BackupPath = 'C:\MitchAI-Backups',
     [string]   $PresetFile = 'C:\MitchAI\VirtualDeck\SDPresets.json',
@@ -419,6 +420,35 @@ if ($ApplyPlan) {
         $plan[$p.Name] = $edits
     }
     Invoke-Plan $plan ("Plan ({0} deck(s))" -f $plan.Count)
+    return
+}
+
+if ($Screens) {
+    # Stream Deck records the monitor names it sees, with geometry, inside
+    # MultiScreenConfiguration on every device record.  Read the first one.
+    $rawBytes = (Get-ItemProperty -Path $RegPath -Name 'Devices').Devices
+    $d = Expand-Blob $rawBytes
+    $kMsc = New-QKey 'MultiScreenConfiguration'
+    $hits = Find-All $d $kMsc
+    if ($hits.Count -eq 0) { Write-Host 'No MultiScreenConfiguration found.'; return }
+    $p = $hits[0] + $kMsc.Length
+    if ((Get-BE32 $d $p) -ne 10) { throw 'MultiScreenConfiguration is not a QString.' }
+    $len = Get-BE32 $d ($p + 4)
+    $json = [System.Text.Encoding]::BigEndianUnicode.GetString($d, $p + 8, $len)
+    $o = $json | ConvertFrom-Json
+    $seen = @{}
+    foreach ($entry in $o) {
+        foreach ($sc in $entry.screens) {
+            $key = "$($sc.geometry.topLeft.x),$($sc.geometry.topLeft.y)"
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            # pipe-delimited so output formatting cannot reshape it
+            Write-Host ("SCREEN|{0}|{1}|{2}|{3}|{4}" -f $sc.name,
+                $sc.geometry.topLeft.x, $sc.geometry.topLeft.y,
+                ($sc.geometry.bottomRight.x - $sc.geometry.topLeft.x + 1),
+                ($sc.geometry.bottomRight.y - $sc.geometry.topLeft.y + 1))
+        }
+    }
     return
 }
 

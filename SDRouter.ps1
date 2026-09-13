@@ -109,8 +109,20 @@ function Write-Config {
     ($h | ConvertTo-Json -Depth 5) | Set-Content $ConfigFile -Encoding UTF8
 }
 
+function Get-ScreenNames {
+    $r = Invoke-Engine '-Screens'
+    $list = @()
+    foreach ($line in ($r.Out -split "`r?`n")) {
+        if ($line -match '^SCREEN\|(.+?)\|(-?\d+)\|(-?\d+)\|(\d+)\|(\d+)\s*$') {
+            $list += [pscustomobject]@{ Name = $Matches[1].Trim(); X = [int]$Matches[2]; Y = [int]$Matches[3]; W = [int]$Matches[4]; H = [int]$Matches[5] }
+        }
+    }
+    return $list
+}
+
 function Get-Monitors {
     $cfg = Read-Config
+    $names = @(Get-ScreenNames)
     $all = [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
         # WorkingArea is the panel minus the taskbar and any docked bars.
         # Only the monitor that actually has a taskbar loses space, so the
@@ -140,6 +152,10 @@ function Get-Monitors {
         $m | Add-Member -NotePropertyName Align -NotePropertyValue $align -Force
         $toggle = if ($c -and $c.toggle -gt 0) { $c.toggle } else { $i }
         $m | Add-Member -NotePropertyName Toggle -NotePropertyValue $toggle -Force
+        # match Stream Deck's own screen list by position
+        $hit = $names | Where-Object { $_.X -eq $m.X -and $_.Y -eq $m.Y } | Select-Object -First 1
+        $model = if ($hit) { ($hit.Name -replace '\s*\(\d+\)\s*$', '') } else { '' }
+        $m | Add-Member -NotePropertyName Model -NotePropertyValue $model -Force
     }
     return $all
 }
@@ -583,7 +599,7 @@ function Build-Destinations {
     $monPanel.Controls.Clear()
     foreach ($m in $script:Monitors) {
         $card = New-Object System.Windows.Forms.Panel
-        $card.Size = New-Object System.Drawing.Size(252, 152)
+        $card.Size = New-Object System.Drawing.Size(252, 174)
         $card.BackColor = $script:Panel
         $card.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
         $card.Tag = $m
@@ -600,8 +616,18 @@ function Build-Destinations {
         $card.Controls.Add($l1)
 
         $l2 = New-Object System.Windows.Forms.Label
+        $lm = New-Object System.Windows.Forms.Label
+        $lm.Text = if ($m.Model) { $m.Model.ToUpper() } else { 'DISPLAY' }
+        $lm.Location = New-Object System.Drawing.Point(0, 34)
+        $lm.Size = New-Object System.Drawing.Size(252, 22)
+        $lm.TextAlign = 'MiddleCenter'
+        $lm.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+        $lm.BackColor = $script:Amber
+        $lm.ForeColor = [System.Drawing.Color]::Black
+        $card.Controls.Add($lm)
+
         $l2.Text = "$($m.W) x $($m.H)"
-        $l2.Location = New-Object System.Drawing.Point(0, 34)
+        $l2.Location = New-Object System.Drawing.Point(0, 56)
         $l2.Size = New-Object System.Drawing.Size(252, 30)
         $l2.Font = New-Object System.Drawing.Font('Segoe UI Black', 13, [System.Drawing.FontStyle]::Bold)
         $l2.TextAlign = 'MiddleCenter'
@@ -611,20 +637,20 @@ function Build-Destinations {
 
         $l3 = New-Object System.Windows.Forms.Label
         $l3.Text = 'First deck'
-        $l3.Location = New-Object System.Drawing.Point(10, 72)
+        $l3.Location = New-Object System.Drawing.Point(10, 94)
         $l3.Size = New-Object System.Drawing.Size(64, 20)
         $l3.ForeColor = [System.Drawing.Color]::FromArgb(150, 150, 155)
         $card.Controls.Add($l3)
 
         $l5 = New-Object System.Windows.Forms.Label
         $l5.Text = 'Toggle'
-        $l5.Location = New-Object System.Drawing.Point(10, 102)
+        $l5.Location = New-Object System.Drawing.Point(10, 124)
         $l5.Size = New-Object System.Drawing.Size(50, 20)
         $l5.ForeColor = [System.Drawing.Color]::FromArgb(150, 150, 155)
         $card.Controls.Add($l5)
 
         $tcb = New-Object System.Windows.Forms.ComboBox
-        $tcb.Location = New-Object System.Drawing.Point(62, 100)
+        $tcb.Location = New-Object System.Drawing.Point(62, 122)
         $tcb.Size = New-Object System.Drawing.Size(112, 22)
         $tcb.DropDownStyle = 'DropDownList'
         [void]$tcb.Items.Add('none')
@@ -642,7 +668,7 @@ function Build-Destinations {
 
         $tog = New-Object System.Windows.Forms.Button
         $tog.Text = 'Toggle'
-        $tog.Location = New-Object System.Drawing.Point(178, 99)
+        $tog.Location = New-Object System.Drawing.Point(178, 121)
         $tog.Size = New-Object System.Drawing.Size(64, 24)
         $tog.FlatStyle = 'Flat'
         $tog.BackColor = [System.Drawing.Color]::FromArgb(52, 52, 58)
@@ -665,13 +691,13 @@ function Build-Destinations {
 
         $range = New-Object System.Windows.Forms.Label
         $ms = @($script:AllSlots | Where-Object { $_.Device -eq $m.Device })
-        $range.Location = New-Object System.Drawing.Point(10, 128)
+        $range.Location = New-Object System.Drawing.Point(10, 150)
         $range.Size = New-Object System.Drawing.Size(230, 18)
         $range.ForeColor = [System.Drawing.Color]::FromArgb(210, 120, 130)
         $card.Controls.Add($range)
 
         $nud = New-Object System.Windows.Forms.NumericUpDown
-        $nud.Location = New-Object System.Drawing.Point(76, 70)
+        $nud.Location = New-Object System.Drawing.Point(76, 92)
         $nud.Size = New-Object System.Drawing.Size(52, 22)
         $nud.Minimum = 1
         $nud.Maximum = 200
@@ -691,13 +717,13 @@ function Build-Destinations {
 
         $l4 = New-Object System.Windows.Forms.Label
         $l4.Text = 'Slack'
-        $l4.Location = New-Object System.Drawing.Point(140, 72)
+        $l4.Location = New-Object System.Drawing.Point(140, 94)
         $l4.Size = New-Object System.Drawing.Size(40, 20)
         $l4.ForeColor = [System.Drawing.Color]::FromArgb(150, 150, 155)
         $card.Controls.Add($l4)
 
         $cmb = New-Object System.Windows.Forms.ComboBox
-        $cmb.Location = New-Object System.Drawing.Point(180, 70)
+        $cmb.Location = New-Object System.Drawing.Point(180, 92)
         $cmb.Size = New-Object System.Drawing.Size(62, 22)
         $cmb.DropDownStyle = 'DropDownList'
         [void]$cmb.Items.AddRange(@('Left','Center','Right'))
