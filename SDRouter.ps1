@@ -68,6 +68,64 @@ $script:Panel   = [System.Drawing.Color]::FromArgb(34, 34, 38)
 $script:PanelHi = [System.Drawing.Color]::FromArgb(74, 20, 28)
 $script:Amber   = [System.Drawing.Color]::FromArgb(255, 205, 0)
 
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class SDWin {
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr p);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  public delegate bool EnumProc(IntPtr h, IntPtr p);
+  public struct RECT { public int L, T, R, B; }
+}
+"@ -ErrorAction SilentlyContinue
+
+# Pixels per keySize.  Measured live rather than hardcoded: the ratio depends on
+# the Windows display scaling in force, so a fixed number goes wrong whenever
+# that changes (100% gives ~10.0, 125% gives ~12.5).
+$script:PxW = 10.0
+$script:PxH = 5.16
+
+function Measure-DeckScale {
+    $proc = Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $proc) { return $false }
+    $sdPid = $proc.Id
+    $wins = @()
+    $cb = [SDWin+EnumProc]{ param($h,$p)
+        $pid2 = 0
+        [void][SDWin]::GetWindowThreadProcessId($h, [ref]$pid2)
+        if ($pid2 -eq $sdPid -and [SDWin]::IsWindowVisible($h)) {
+            $r = New-Object SDWin+RECT
+            [void][SDWin]::GetWindowRect($h, [ref]$r)
+            $w = $r.R - $r.L; $hh = $r.B - $r.T
+            if ($w -gt 50 -and ($w / [double]$hh) -gt 1.6 -and ($w / [double]$hh) -lt 2.3) {
+                $script:__wins += ,@($r.L, $r.T, $w, $hh)
+            }
+        }
+        return $true
+    }
+    $script:__wins = @()
+    [void][SDWin]::EnumWindows($cb, [IntPtr]::Zero)
+    if ($script:__wins.Count -eq 0) { return $false }
+
+    # pair each window with the deck at the same position
+    $ratW = @(); $ratH = @()
+    foreach ($w in $script:__wins) {
+        $d = $script:Decks | Where-Object {
+            [math]::Abs($_.X - $w[0]) -le 12 -and [math]::Abs($_.Y - $w[1]) -le 12
+        } | Select-Object -First 1
+        if ($d -and $d.KeySize -gt 0) {
+            $ratW += ($w[2] / [double]$d.KeySize)
+            $ratH += ($w[3] / [double]$d.KeySize)
+        }
+    }
+    if ($ratW.Count -eq 0) { return $false }
+    $script:PxW = ($ratW | Measure-Object -Average).Average
+    $script:PxH = ($ratH | Measure-Object -Average).Average
+    return $true
+}
+
 function Invoke-Engine([string]$ArgLine) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName  = 'powershell.exe'
@@ -96,7 +154,7 @@ function Read-Config {
         $o = Get-Content $ConfigFile -Raw | ConvertFrom-Json
         $h = @{}
         foreach ($p in $o.PSObject.Properties) {
-            $h[$p.Name] = @{ start = [int]$p.Value.start; align = [string]$p.Value.align; toggle = [int]$p.Value.toggle }
+            $h[$p.Name] = @{ start = [int]$p.Value.start; align = [string]$p.Value.align; toggle = [int]$p.Value.toggle; layout = [string]$p.Value.layout }
         }
         return $h
     } catch { return @{} }
@@ -105,7 +163,10 @@ function Write-Config {
     $dir = Split-Path $ConfigFile -Parent
     if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $h = @{}
-    foreach ($m in $script:Monitors) { $h[$m.Device] = @{ start = $m.Start; align = $m.Align; toggle = $m.Toggle } }
+    foreach ($m in $script:Monitors) {
+        $lay = if ($script:Selection[$m.Device]) { $script:Selection[$m.Device].Name } else { '' }
+        $h[$m.Device] = @{ start = $m.Start; align = $m.Align; toggle = $m.Toggle; layout = $lay }
+    }
     ($h | ConvertTo-Json -Depth 5) | Set-Content $ConfigFile -Encoding UTF8
 }
 
@@ -156,6 +217,7 @@ function Get-Monitors {
         $hit = $names | Where-Object { $_.X -eq $m.X -and $_.Y -eq $m.Y } | Select-Object -First 1
         $model = if ($hit) { ($hit.Name -replace '\s*\(\d+\)\s*$', '') } else { '' }
         $m | Add-Member -NotePropertyName Model -NotePropertyValue $model -Force
+        $m | Add-Member -NotePropertyName SavedLayout -NotePropertyValue $(if ($c) { [string]$c.layout } else { '' }) -Force
     }
     return $all
 }
@@ -224,14 +286,14 @@ function Get-Geometry($m, $t) {
     # plus a border.  Measured against known key sizes (88/95/96/98):
     #   width  ~= keySize * 10
     #   height ~= keySize * 5 + 16
-    $chromeH = 16
-    $keySize = [math]::Floor([math]::Min($slotW / 10, ($slotH - $chromeH) / 5))
+    # window size per keySize is measured at startup (see Measure-DeckScale)
+    $gap = 6
+    $keySize = [math]::Floor([math]::Min(($slotW - $gap) / $script:PxW, ($slotH - $gap) / $script:PxH))
     if ($keySize -lt 20) { $keySize = 20 }
-    $deckW = $keySize * 10
-    $deckH = ($keySize * 5) + $chromeH
+    $deckW = [int][math]::Ceiling($keySize * $script:PxW) + $gap
+    $deckH = [int][math]::Ceiling($keySize * $script:PxH) + $gap
 
     $blockW = $deckW * $t.Cols
-    $blockH = $deckH * $t.Rows
     $align = Get-Align $m
     # the setting names where the SLACK sits, so the deck block goes opposite
     $originX = switch ($align) {
@@ -239,11 +301,19 @@ function Get-Geometry($m, $t) {
         'Right' { $ux }                     # slack on the right, decks pushed left
         default { $ux + [math]::Floor(($uw - $blockW) / 2) }
     }
-    $originY = $uy + ($uh - $blockH)        # sit on the bottom of the usable area
+    # one row sits on the bottom; multiple rows spread evenly from the top of
+    # the usable area to the bottom, so rows never touch
+    if ($t.Rows -le 1) {
+        $originY = $uy + ($uh - $deckH)
+        $rowStep = 0
+    } else {
+        $originY = $uy
+        $rowStep = [math]::Floor(($uh - $deckH) / ($t.Rows - 1))
+    }
 
     return [pscustomobject]@{
         SlotW = $slotW; SlotH = $slotH; KeySize = $keySize
-        DeckW = $deckW; DeckH = $deckH
+        DeckW = $deckW; DeckH = $deckH; RowStep = $rowStep
         OriginX = $originX; OriginY = $originY
     }
 }
@@ -272,7 +342,7 @@ function Build-AllSlots {
                     Monitor = $m.Name; Device = $m.Device
                     Index = $i + 1; Col = $col; Row = $screenRow
                     X = $g.OriginX + ($col * $g.DeckW)
-                    Y = $g.OriginY + ($screenRow * $g.DeckH)
+                    Y = $g.OriginY + ($screenRow * $g.RowStep)
                     W = $g.DeckW; H = $g.DeckH
                     SlotW = $g.SlotW; SlotH = $g.SlotH
                     KeySize = $g.KeySize
@@ -297,6 +367,7 @@ $form = New-Object System.Windows.Forms.Form
 $form.Text = 'MitchAI Virtual Deck Router'
 $form.Size = New-Object System.Drawing.Size(1352, 916)
 $form.StartPosition = 'CenterScreen'
+$form.TopMost = $true       # deck windows sit above everything, so the panel must too
 $form.BackColor = [System.Drawing.Color]::FromArgb(22, 22, 24)
 $form.ForeColor = [System.Drawing.Color]::Gainsboro
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
@@ -390,15 +461,24 @@ $btnRefresh.BackColor = [System.Drawing.Color]::FromArgb(52, 52, 58)
 $btnRefresh.ForeColor = [System.Drawing.Color]::Gainsboro
 $form.Controls.Add($btnRefresh)
 
+$btnAllOff = New-Object System.Windows.Forms.Button
+$btnAllOff.Text = 'Toggle all'
+$btnAllOff.Location = New-Object System.Drawing.Point(748, 626)
+$btnAllOff.Size = New-Object System.Drawing.Size(100, 26)
+$btnAllOff.FlatStyle = 'Flat'
+$btnAllOff.BackColor = [System.Drawing.Color]::FromArgb(52, 52, 58)
+$btnAllOff.ForeColor = [System.Drawing.Color]::Gainsboro
+$form.Controls.Add($btnAllOff)
+
 $lblHide = New-Object System.Windows.Forms.Label
 $lblHide.Text = 'Hide decks above'
-$lblHide.Location = New-Object System.Drawing.Point(924, 630)
+$lblHide.Location = New-Object System.Drawing.Point(862, 630)
 $lblHide.Size = New-Object System.Drawing.Size(104, 20)
 $lblHide.ForeColor = [System.Drawing.Color]::FromArgb(150, 150, 155)
 $form.Controls.Add($lblHide)
 
 $nudHide = New-Object System.Windows.Forms.NumericUpDown
-$nudHide.Location = New-Object System.Drawing.Point(1030, 628)
+$nudHide.Location = New-Object System.Drawing.Point(968, 628)
 $nudHide.Size = New-Object System.Drawing.Size(56, 22)
 $nudHide.Minimum = 0
 $nudHide.Maximum = 500
@@ -408,7 +488,7 @@ $form.Controls.Add($nudHide)
 
 $btnHide = New-Object System.Windows.Forms.Button
 $btnHide.Text = 'Hide'
-$btnHide.Location = New-Object System.Drawing.Point(1094, 626)
+$btnHide.Location = New-Object System.Drawing.Point(1032, 626)
 $btnHide.Size = New-Object System.Drawing.Size(70, 26)
 $btnHide.FlatStyle = 'Flat'
 $btnHide.BackColor = [System.Drawing.Color]::FromArgb(52, 52, 58)
@@ -448,17 +528,17 @@ function Draw-Wire($g, $rect, $cols, $rows, $slots, $showLabels, $align) {
 
     # deck window is ~1.94:1 (keySize*10 by keySize*5+chrome), butted together,
     # slack pushed to one edge, block sitting on the bottom
-    $aspect = 10.0 / 5.16
+    $aspect = $script:PxW / $script:PxH
     $dw = [math]::Min($rect.Width / $cols, ($rect.Height / $rows) * $aspect)
     $dh = $dw / $aspect
     $blockW = $dw * $cols
-    $blockH = $dh * $rows
+    if ($rows -le 1) { $rowStep = 0 } else { $rowStep = ($rect.Height - $dh) / ($rows - 1) }
     $ox = switch ($align) {
         'Left'  { $rect.X + ($rect.Width - $blockW) }
         'Right' { $rect.X }
         default { $rect.X + (($rect.Width - $blockW) / 2) }
     }
-    $oy = $rect.Y + ($rect.Height - $blockH)
+    $oy = if ($rows -le 1) { $rect.Y + ($rect.Height - $dh) } else { $rect.Y }
 
     $deckPen = New-Object System.Drawing.Pen ($script:Red), 1
     $deckBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(52, 120, 20, 28))
@@ -469,7 +549,7 @@ function Draw-Wire($g, $rect, $cols, $rows, $slots, $showLabels, $align) {
         for ($col = 0; $col -lt $cols; $col++) {
             $screenRow = $rows - 1 - $row
             $x = $ox + ($col * $dw)
-            $y = $oy + ($screenRow * $dh)
+            $y = $oy + ($screenRow * $rowStep)
             $r = New-Object System.Drawing.RectangleF($x, $y, $dw, $dh)
             $g.FillRectangle($deckBrush, $r)
             $g.DrawRectangle($deckPen, $r.X, $r.Y, $r.Width, $r.Height)
@@ -484,13 +564,15 @@ function Draw-Wire($g, $rect, $cols, $rows, $slots, $showLabels, $align) {
 }
 
 $preview.Add_Paint({
+  try {
     $g = $_.Graphics
     $g.SmoothingMode = 'AntiAlias'
     $tpl = if ($script:SelMon) { $script:Selection[$script:SelMon.Device] } else { $null }
     if (-not $script:SelMon -or -not $tpl) {
         $f = New-Object System.Drawing.Font('Segoe UI', 10)
         $b = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(110,110,115))
-        $g.DrawString('Select a destination, then a source.', $f, $b, 16, 16)
+        $msg = if ($script:SelMon) { "$($script:SelMon.Name) - no layout selected" } else { 'Select a destination, then a source.' }
+        $g.DrawString($msg, $f, $b, 16, 16)
         return
     }
     $m = $script:SelMon; $t = $tpl
@@ -502,6 +584,7 @@ $preview.Add_Paint({
     $rect = New-Object System.Drawing.Rectangle(
         [int](($preview.Width - $w) / 2), [int](($preview.Height - $h) / 2), $w, $h)
     Draw-Wire $g $rect $t.Cols $t.Rows $script:Slots $true (Get-Align $m)
+  } catch { }
 })
 
 # ---------------------------------------------------------------- selection
@@ -564,8 +647,10 @@ function Build-Sources {
         })
 
         $pick = {
+          try {
             $t3 = if ($this.Tag) { $this.Tag } else { $this.Parent.Tag }
             $script:Selection[$script:SelMon.Device] = $t3
+            Write-Config
             foreach ($c in $srcPanel.Controls) {
                 $c.BackColor = if ($c.Tag -and $c.Tag.Name -eq $t3.Name) { $script:PanelHi }
                                else { $script:Panel }
@@ -574,8 +659,13 @@ function Build-Sources {
             $preview.Invalidate()
             Build-Destinations
             Refresh-Info
+          } catch { Add-Log "ERROR (source): $($_.Exception.Message) [line $($_.InvocationInfo.ScriptLineNumber)]" }
         }
         $card.Add_Click($pick); $lbl.Add_Click($pick); $wire.Add_Click($pick)
+
+        # show which layout this monitor is already set to
+        $chosen = $script:Selection[$script:SelMon.Device]
+        if ($chosen -and $chosen.Name -eq $t.Name) { $card.BackColor = $script:PanelHi }
 
         $srcPanel.Controls.Add($card)
     }
@@ -706,12 +796,29 @@ function Build-Destinations {
         $nud.ForeColor = [System.Drawing.Color]::Gainsboro
         $nud.Tag = @{ Mon = $m; Range = $range }
         $nud.Add_ValueChanged({
+          try {
             $this.Tag.Mon.Start = [int]$this.Value
             Write-Config
             Build-AllSlots
             $preview.Invalidate()
             Update-Range $this.Tag.Mon $this.Tag.Range
             Refresh-Info
+          } catch { Add-Log "ERROR (first deck): $($_.Exception.Message) [line $($_.InvocationInfo.ScriptLineNumber)]" }
+        })
+        # typing into a NumericUpDown does not raise ValueChanged until the
+        # control is committed, so force it on leave and on Enter
+        $nud.Add_Leave({
+          try {
+            $this.Tag.Mon.Start = [int]$this.Value
+            Write-Config
+            Build-AllSlots
+            $preview.Invalidate()
+            Update-Range $this.Tag.Mon $this.Tag.Range
+            Refresh-Info
+          } catch { }
+        })
+        $nud.Add_KeyUp({
+            if ($_.KeyCode -eq 'Return') { $this.Parent.Focus() | Out-Null }
         })
         $card.Controls.Add($nud)
 
@@ -732,17 +839,20 @@ function Build-Destinations {
         $cmb.ForeColor = [System.Drawing.Color]::Gainsboro
         $cmb.Tag = $m
         $cmb.Add_SelectedIndexChanged({
+          try {
             $this.Tag.Align = [string]$this.SelectedItem
             Write-Config
             Build-AllSlots
             $preview.Invalidate()
             Refresh-Info
+          } catch { Add-Log "ERROR (slack): $($_.Exception.Message) [line $($_.InvocationInfo.ScriptLineNumber)]" }
         })
         $card.Controls.Add($cmb)
 
         Update-Range $m $range
 
         $pick = {
+          try {
             $mm = if ($this.Tag) { $this.Tag } else { $this.Parent.Tag }
             $script:SelMon = $mm
             foreach ($c in $monPanel.Controls) {
@@ -753,8 +863,11 @@ function Build-Destinations {
             Build-AllSlots
             $preview.Invalidate()
             Refresh-Info
+          } catch { Add-Log "ERROR (destination): $($_.Exception.Message) [line $($_.InvocationInfo.ScriptLineNumber)]" }
         }
-        $card.Add_Click($pick); $l1.Add_Click($pick); $l2.Add_Click($pick); $range.Add_Click($pick)
+        $card.Add_Click($pick); $l1.Add_Click($pick); $lm.Add_Click($pick)
+        $l2.Add_Click($pick); $range.Add_Click($pick)
+        $l3.Add_Click($pick); $l4.Add_Click($pick); $l5.Add_Click($pick)
 
         if ($script:SelMon -and $script:SelMon.Device -eq $m.Device) {
             $card.BackColor = $script:PanelHi
@@ -778,20 +891,35 @@ function Invoke-Write([hashtable]$plan, [string]$label) {
 
     if (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue) {
         Add-Log 'Closing Stream Deck...'
-        & taskkill /IM StreamDeck.exe 2>&1 | Out-Null
-        $gone = $false
-        for ($i = 0; $i -lt 40; $i++) {
-            Start-Sleep -Milliseconds 250
-            if (-not (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) { $gone = $true; break }
-        }
-        if (-not $gone) {
-            Add-Log 'Did not close on request - forcing.'
-            & taskkill /IM StreamDeck.exe /F 2>&1 | Out-Null
-            for ($i = 0; $i -lt 20; $i++) {
-                Start-Sleep -Milliseconds 250
-                if (-not (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) { break }
+        # taskkill writes to stderr when it is refused, which would otherwise be
+        # fatal here, so ask politely first and fall back to Stop-Process
+        $old = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            foreach ($pr in @(Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) {
+                try { [void]$pr.CloseMainWindow() } catch { }
             }
-        }
+            $gone = $false
+            for ($i = 0; $i -lt 32; $i++) {
+                Start-Sleep -Milliseconds 250
+                if (-not (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) { $gone = $true; break }
+            }
+            if (-not $gone) {
+                Add-Log 'Did not close on request - forcing.'
+                foreach ($pr in @(Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) {
+                    try { Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue } catch { }
+                }
+                for ($i = 0; $i -lt 24; $i++) {
+                    Start-Sleep -Milliseconds 250
+                    if (-not (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) { $gone = $true; break }
+                }
+            }
+            if (-not $gone) {
+                Add-Log 'Could not close Stream Deck - close it from the tray, then press TAKE again.'
+                $ErrorActionPreference = $old
+                return
+            }
+        } finally { $ErrorActionPreference = $old }
         Start-Sleep -Milliseconds 750
     }
 
@@ -808,6 +936,9 @@ function Invoke-Write([hashtable]$plan, [string]$label) {
 }
 
 $btnTake.Add_Click({
+    # move focus off any field being typed into so its value commits
+    $btnTake.Focus() | Out-Null
+    [System.Windows.Forms.Application]::DoEvents()
     if (-not $script:AllSlots) { return }
     $plan = @{}
     foreach ($s in $script:AllSlots) {
@@ -838,20 +969,33 @@ $btnTake.Add_Click({
 
     if (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue) {
         Add-Log 'Closing Stream Deck...'
-        & taskkill /IM StreamDeck.exe 2>&1 | Out-Null
-        $gone = $false
-        for ($i = 0; $i -lt 40; $i++) {
-            Start-Sleep -Milliseconds 250
-            if (-not (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) { $gone = $true; break }
-        }
-        if (-not $gone) {
-            Add-Log 'Did not close on request - forcing.'
-            & taskkill /IM StreamDeck.exe /F 2>&1 | Out-Null
-            for ($i = 0; $i -lt 20; $i++) {
-                Start-Sleep -Milliseconds 250
-                if (-not (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) { break }
+        $old = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            foreach ($pr in @(Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) {
+                try { [void]$pr.CloseMainWindow() } catch { }
             }
-        }
+            $gone = $false
+            for ($i = 0; $i -lt 32; $i++) {
+                Start-Sleep -Milliseconds 250
+                if (-not (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) { $gone = $true; break }
+            }
+            if (-not $gone) {
+                Add-Log 'Did not close on request - forcing.'
+                foreach ($pr in @(Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) {
+                    try { Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue } catch { }
+                }
+                for ($i = 0; $i -lt 24; $i++) {
+                    Start-Sleep -Milliseconds 250
+                    if (-not (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) { $gone = $true; break }
+                }
+            }
+            if (-not $gone) {
+                Add-Log 'Could not close Stream Deck - close it from the tray, then press TAKE again.'
+                $ErrorActionPreference = $old
+                return
+            }
+        } finally { $ErrorActionPreference = $old }
         Start-Sleep -Milliseconds 750
     }
 
@@ -870,12 +1014,27 @@ $btnTake.Add_Click({
 
 $btnRefresh.Add_Click({
     $script:Decks = @(Get-Decks)
+    if (Measure-DeckScale) { Add-Log ("Measured deck scale: {0:N2} x {1:N2}" -f $script:PxW, $script:PxH) }
     Build-AllSlots
     Build-Destinations
     $preview.Invalidate()
     Refresh-Info
     Add-Log "Rescanned: $($script:Decks.Count) virtual deck(s)"
     $nudHide.Value = [math]::Min($script:Decks.Count, $nudHide.Maximum)
+})
+
+$btnAllOff.Add_Click({
+    if (-not (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue)) {
+        Add-Log 'Stream Deck is not running - nothing to toggle.'
+        return
+    }
+    $keys = @($script:Monitors | Where-Object { $_.Toggle -gt 0 } | ForEach-Object { $_.Toggle } | Sort-Object -Unique)
+    if ($keys.Count -eq 0) { Add-Log 'No toggle keys assigned.'; return }
+    foreach ($k in $keys) {
+        [System.Windows.Forms.SendKeys]::SendWait("^%{F$k}")
+        Start-Sleep -Milliseconds 120
+    }
+    Add-Log ("Toggled " + ($keys | ForEach-Object { "Ctrl+Alt+F$_" }) -join ', ')
 })
 
 $btnHide.Add_Click({
@@ -894,6 +1053,17 @@ $script:Monitors = @(Get-Monitors)
 $script:Decks    = @(Get-Decks)
 Add-Log "Engine: $Engine"
 Add-Log "$($script:Monitors.Count) monitor(s), $($script:Decks.Count) virtual deck(s)"
+foreach ($m in $script:Monitors) {
+    if ($m.SavedLayout) {
+        $t = Get-Templates $m | Where-Object { $_.Name -eq $m.SavedLayout } | Select-Object -First 1
+        if ($t) { $script:Selection[$m.Device] = $t }
+    }
+}
+if (Measure-DeckScale) {
+    Add-Log ("Measured deck scale: {0:N2} x {1:N2} px per key size" -f $script:PxW, $script:PxH)
+} else {
+    Add-Log "Could not measure deck windows - using defaults ($($script:PxW) x $($script:PxH))."
+}
 Build-Destinations
 Build-AllSlots
 Refresh-Info

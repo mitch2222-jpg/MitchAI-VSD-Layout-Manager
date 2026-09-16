@@ -58,6 +58,8 @@ param(
     [double]   $Opacity = -1,
     [int64]    $BackgroundColor = -1,
     [string]   $Shortcut,
+    [string]   $Profile,
+    [switch]   $ListProfiles,
 
     [switch]   $WhatIf,
     [switch]   $DebugJson,
@@ -124,8 +126,10 @@ function Compress-Blob([byte[]]$d) {
 function Get-Decks([byte[]]$d) {
     $kUi   = New-QKey 'UiSDConfiguration'
     $kName = New-QKey 'DeviceName'
+    $kProf = New-QKey 'ESDProfilesInfo'
     $uiHits   = Find-All $d $kUi
     $nameHits = Find-All $d $kName
+    $profHits = Find-All $d $kProf
     $decks = @()
     foreach ($h in $uiHits) {
         $p = $h + $kUi.Length
@@ -146,7 +150,39 @@ function Get-Decks([byte[]]$d) {
         }
         $ks = $null
         if ($json -match '"keySize"\s*:\s*(\d+)') { $ks = [int]$Matches[1] }
-        $decks += [pscustomobject]@{ Name = $nm; KeySize = $ks; LenOffset = $lenOff; Len = $len; Json = $json }
+
+        # ESDProfilesInfo is a nested QVariantMap, not a JSON string:
+        #   u32 type=8 | u32 count | { u32 keylen, UTF-16BE key, QVariant value }
+        # The value we want is a QString with its own 4-byte length prefix,
+        # so editing it stays local - only that prefix moves.
+        $pOff = -1; $pLen = 0; $pGuid = ''
+        foreach ($ph in $profHits) {
+            if ($ph -ge $h) { break }
+            $q = $ph + $kProf.Length
+            if ((Get-BE32 $d $q) -ne 8) { continue }
+            $cnt = Get-BE32 $d ($q + 4)
+            $cur = $q + 8
+            for ($e = 0; $e -lt $cnt; $e++) {
+                $klen = Get-BE32 $d $cur
+                $key  = [System.Text.Encoding]::BigEndianUnicode.GetString($d, $cur + 4, $klen)
+                $cur += 4 + $klen
+                $vt = Get-BE32 $d $cur
+                $cur += 4
+                if ($vt -eq 10) {
+                    $vlen = Get-BE32 $d $cur
+                    $val  = [System.Text.Encoding]::BigEndianUnicode.GetString($d, $cur + 4, $vlen)
+                    if ($key -eq 'ESDProfilesPreferred') { $pOff = $cur; $pLen = $vlen; $pGuid = $val }
+                    $cur += 4 + $vlen
+                } elseif ($vt -eq 1) { $cur += 1 }
+                elseif ($vt -eq 2)   { $cur += 4 }
+                else { break }
+            }
+        }
+
+        $decks += [pscustomobject]@{
+            Name = $nm; KeySize = $ks; LenOffset = $lenOff; Len = $len; Json = $json
+            ProfOffset = $pOff; ProfLen = $pLen; Profile = $pGuid
+        }
     }
     return $decks
 }
@@ -184,6 +220,48 @@ function Edit-Json([string]$json, [hashtable]$edits) {
         $json = $json -replace $pat, $rep
     }
     return $json
+}
+
+$script:ProfilesRoot = Join-Path $env:APPDATA 'Elgato\StreamDeck\ProfilesV3'
+
+# Profiles are bound to one device by UUID, so a name only resolves in the
+# context of a specific deck.  Find the deck's device via its current profile.
+function Get-ProfilesForDeck($deck) {
+    if (-not (Test-Path $script:ProfilesRoot)) { return @() }
+    if (-not $deck.Profile) { return @() }
+    $curDir = Get-ChildItem $script:ProfilesRoot -Directory | Where-Object { $_.Name -like "$($deck.Profile)*" } | Select-Object -First 1
+    if (-not $curDir) { return @() }
+    $curMan = Join-Path $curDir.FullName 'manifest.json'
+    if (-not (Test-Path $curMan)) { return @() }
+    $devUuid = (Get-Content $curMan -Raw | ConvertFrom-Json).Device.UUID
+    if (-not $devUuid) { return @() }
+
+    $out = @()
+    foreach ($dir in (Get-ChildItem $script:ProfilesRoot -Directory)) {
+        $f = Join-Path $dir.FullName 'manifest.json'
+        if (-not (Test-Path $f)) { continue }
+        try { $m = Get-Content $f -Raw | ConvertFrom-Json } catch { continue }
+        if (-not $m.Device) { continue }
+        if ("$($m.Device.UUID)" -ne "$devUuid") { continue }
+        $out += [pscustomobject]@{
+            Guid = ($dir.Name -replace '\.sdProfile$','')
+            Name = $m.Name
+            App  = $m.AppIdentifier
+        }
+    }
+    return $out
+}
+
+function Resolve-Profile($deck, [string]$want) {
+    if ($want -match '^[0-9a-fA-F]{8}-') { return $want.ToLower() }
+    $list = Get-ProfilesForDeck $deck
+    $hit = @($list | Where-Object { $_.Name -eq $want })
+    if ($hit.Count -eq 0) {
+        $names = ($list | ForEach-Object { $_.Name }) -join ', '
+        throw "No profile named '$want' on $($deck.Name). Available: $names"
+    }
+    if ($hit.Count -gt 1) { throw "'$want' matched $($hit.Count) profiles on $($deck.Name)." }
+    return $hit[0].Guid.ToLower()
 }
 
 function Get-Edits {
@@ -271,19 +349,51 @@ function Invoke-Plan([hashtable]$plan, [string]$label) {
     $d        = Expand-Blob $rawBytes
     $decks    = @(Get-Decks $d)
 
-    $todo = @(); $missing = @()
+    $patches = @()      # every string edit, from either field
+    $todo    = @()      # per-deck summary for reporting
+    $missing = @()
+
     foreach ($k in $plan.Keys) {
         $m = @($decks | Where-Object { $_.Name -eq $k })
         if ($m.Count -eq 0) { $missing += $k; continue }
         $cur = $m[0]
-        $want = if ($plan[$k] -is [string]) { [string]$plan[$k] } else { [string](Edit-Json $cur.Json ([hashtable]$plan[$k])) }
-        if ($DebugJson) {
-            Write-Host "--- $k" -ForegroundColor Cyan
-            Write-Host "OLD: $($cur.Json)"
-            Write-Host "NEW: $want"
-            Write-Host "OLD type $($cur.Json.GetType().Name) len $($cur.Json.Length) | NEW type $($want.GetType().Name) len $($want.Length)"
+        $e = $plan[$k]
+
+        # whole-config replacement (presets) or field edits
+        if ($e -is [string]) {
+            if ([string]$e -ne $cur.Json) {
+                $patches += [pscustomobject]@{ Off = $cur.LenOffset; Len = $cur.Len; New = [string]$e; Deck = $cur.Name; Kind = 'ui' }
+                $todo += [pscustomobject]@{ Deck = $cur; Note = 'config replaced' }
+            }
+            continue
         }
-        if ($want -ne $cur.Json) { $todo += [pscustomobject]@{ Deck = $cur; Want = $want } }
+
+        $edits = [hashtable]$e
+        $note = @()
+
+        $prof = $null
+        if ($edits.ContainsKey('profile')) {
+            $prof = [string]$edits['profile']
+            $edits = $edits.Clone()
+            $edits.Remove('profile')
+        }
+
+        if ($edits.Count -gt 0) {
+            $want = [string](Edit-Json $cur.Json $edits)
+            if ($want -ne $cur.Json) {
+                $patches += [pscustomobject]@{ Off = $cur.LenOffset; Len = $cur.Len; New = $want; Deck = $cur.Name; Kind = 'ui' }
+                $ka = if ($cur.Json -match '"keySize"\s*:\s*(\d+)') { $Matches[1] } else { '?' }
+                $kb = if ($want -match '"keySize"\s*:\s*(\d+)') { $Matches[1] } else { '?' }
+                $note += if ($ka -ne $kb) { "keySize $ka -> $kb" } else { 'config updated' }
+            }
+        }
+
+        if ($prof -and $cur.ProfOffset -ge 0 -and $prof -ne $cur.Profile) {
+            $patches += [pscustomobject]@{ Off = $cur.ProfOffset; Len = $cur.ProfLen; New = $prof; Deck = $cur.Name; Kind = 'profile' }
+            $note += "profile -> $($prof.Substring(0,8))"
+        }
+
+        if ($note.Count -gt 0) { $todo += [pscustomobject]@{ Deck = $cur; Note = ($note -join ', ') } }
     }
 
     if ($missing.Count -gt 0) {
@@ -291,17 +401,14 @@ function Invoke-Plan([hashtable]$plan, [string]$label) {
     }
     Write-Host ("{0}: {1} deck(s) to change." -f $label, $todo.Count)
     foreach ($t in ($todo | Sort-Object { $_.Deck.Name })) {
-        $a = $t.Deck.Json; $b = $t.Want
-        $ka = if ($a -match '"keySize"\s*:\s*(\d+)') { $Matches[1] } else { '?' }
-        $kb = if ($b -match '"keySize"\s*:\s*(\d+)') { $Matches[1] } else { '?' }
-        $note = if ($ka -ne $kb) { "keySize $ka -> $kb" } else { "config updated" }
-        Write-Host ("  {0,-24} {1}" -f $t.Deck.Name, $note)
+        Write-Host ("  {0,-24} {1}" -f $t.Deck.Name, $t.Note)
     }
-    if ($todo.Count -eq 0) { Write-Host 'Nothing to do.' -ForegroundColor Yellow; return }
+    if ($patches.Count -eq 0) { Write-Host 'Nothing to do.' -ForegroundColor Yellow; return }
 
+    # highest offset first so earlier offsets stay valid
     $newD = $d
-    foreach ($t in ($todo | Sort-Object { $_.Deck.LenOffset } -Descending)) {
-        $newD = Set-DeckJson $newD $t.Deck.LenOffset $t.Deck.Len $t.Want
+    foreach ($pt in ($patches | Sort-Object Off -Descending)) {
+        $newD = Set-DeckJson $newD $pt.Off $pt.Len $pt.New
     }
     $newRaw = Compress-Blob $newD
 
@@ -310,16 +417,17 @@ function Invoke-Plan([hashtable]$plan, [string]$label) {
     catch { throw "Rebuilt blob failed to re-parse: $($_.Exception.Message). Nothing written." }
     if ($check.Count -ne $decks.Count) { throw "Deck count changed. Nothing written." }
 
-    $expect = @{}
-    foreach ($t in $todo) { $expect[$t.Deck.Name] = $t.Want }
+    $wantUi = @{}; $wantProf = @{}
+    foreach ($pt in $patches) {
+        if ($pt.Kind -eq 'ui') { $wantUi[$pt.Deck] = $pt.New } else { $wantProf[$pt.Deck] = $pt.New }
+    }
     foreach ($o in $decks) {
         $n = @($check | Where-Object { $_.Name -eq $o.Name })[0]
         if ($null -eq $n) { throw "Deck '$($o.Name)' vanished. Nothing written." }
-        if ($expect.ContainsKey($o.Name)) {
-            if ($n.Json -ne $expect[$o.Name]) { throw "Verify failed on '$($o.Name)'. Nothing written." }
-        } elseif ($n.Json -ne $o.Json) {
-            throw "Collateral change on '$($o.Name)'. Nothing written."
-        }
+        $expUi   = if ($wantUi.ContainsKey($o.Name))   { $wantUi[$o.Name] }   else { $o.Json }
+        $expProf = if ($wantProf.ContainsKey($o.Name)) { $wantProf[$o.Name] } else { $o.Profile }
+        if ($n.Json -ne $expUi)      { throw "Verify failed on '$($o.Name)' (config). Nothing written." }
+        if ($n.Profile -ne $expProf) { throw "Verify failed on '$($o.Name)' (profile). Nothing written." }
     }
 
     Write-Host ("{0} bytes -> {1} bytes (delta {2})" -f $rawBytes.Length, $newRaw.Length, ($newRaw.Length - $rawBytes.Length))
@@ -452,6 +560,20 @@ if ($Screens) {
     return
 }
 
+if ($ListProfiles) {
+    $rawBytes = (Get-ItemProperty -Path $RegPath -Name 'Devices').Devices
+    $decks = @(Get-Decks (Expand-Blob $rawBytes))
+    $sel = if ($Device) { Select-Decks $decks } else { @($decks[0]) }
+    foreach ($dk in $sel) {
+        Write-Host "$($dk.Name)  (current: $($dk.Profile))"
+        foreach ($pr in (Get-ProfilesForDeck $dk)) {
+            $mark = if ($pr.Guid -like "$($dk.Profile)*") { '*' } else { ' ' }
+            Write-Host ("  {0} {1,-34} app='{2}'  {3}" -f $mark, $pr.Name, $pr.App, $pr.Guid.Substring(0,8))
+        }
+    }
+    return
+}
+
 # ================================================================ backups
 if ($ListBackups) {
     if (-not (Test-Path $BackupPath)) { Write-Host "No backups at $BackupPath"; return }
@@ -476,7 +598,13 @@ $rawBytes = (Get-ItemProperty -Path $RegPath -Name 'Devices').Devices
 $decks    = @(Get-Decks (Expand-Blob $rawBytes))
 
 if ($Raw) {
-    foreach ($s in (Select-Decks $decks)) { Write-Host "$($s.Name):"; Write-Host $s.Json; Write-Host '' }
+    foreach ($s in (Select-Decks $decks)) {
+        Write-Host "$($s.Name):"
+        Write-Host "  UiSDConfiguration: $($s.Json)"
+        Write-Host "  Profile GUID     : $($s.Profile)"
+        Write-Host "  ProfOffset=$($s.ProfOffset) ProfLen=$($s.ProfLen) Profile='$($s.Profile)'"
+        Write-Host ''
+    }
     return
 }
 if ($Detail) {
@@ -488,13 +616,14 @@ if ($Detail) {
             X = $c.pos.x; Y = $c.pos.y; Opacity = $c.opacity
             Locked = $c.posLocked; HideEmpty = $c.hideEmptyKeys
             QtKey = $c.shortcut.qtKey; VKey = $c.shortcut.vkey; Mod = $c.shortcut.mod
+            Profile = $(if ($_.Profile) { $_.Profile.Substring(0,8) } else { '(none)' })
         }
-    } | Format-Table -AutoSize
+    } | Format-Table -AutoSize | Out-String -Width 400 | Write-Host
     return
 }
 
 $edits = Get-Edits
-if ($List -or ($edits.Count -eq 0)) {
+if ($List -or ($edits.Count -eq 0 -and -not $Profile)) {
     $decks | Sort-Object Name | Format-Table Name, KeySize -AutoSize
     Write-Host ("{0} decks, {1} bytes" -f $decks.Count, $rawBytes.Length)
     return
@@ -502,5 +631,9 @@ if ($List -or ($edits.Count -eq 0)) {
 
 $targets = Select-Decks $decks
 $plan = @{}
-foreach ($t in $targets) { $plan[$t.Name] = $edits }
-Invoke-Plan $plan ("{0} deck(s) matched, {1} field(s)" -f $targets.Count, $edits.Count)
+foreach ($t in $targets) {
+    $e = $edits.Clone()
+    if ($Profile) { $e['profile'] = (Resolve-Profile $t $Profile) }
+    $plan[$t.Name] = $e
+}
+Invoke-Plan $plan ("{0} deck(s) matched, {1} field(s)" -f $targets.Count, ($edits.Count + $(if ($Profile) { 1 } else { 0 })))
