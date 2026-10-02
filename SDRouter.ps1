@@ -1,4 +1,4 @@
-<#
+﻿<#
     SDRouter.ps1  - MitchAI Virtual Deck Layout Manager (router panel)
 
     Destinations : monitors from Windows display settings (up to 4)
@@ -84,8 +84,17 @@ public class SDWin {
 # Pixels per keySize.  Measured live rather than hardcoded: the ratio depends on
 # the Windows display scaling in force, so a fixed number goes wrong whenever
 # that changes (100% gives ~10.0, 125% gives ~12.5).
+# VISIBLE deck size per key size.  GetWindowRect reports roughly 131px of
+# invisible frame and shadow around each deck, so measuring windows oversizes
+# them badly.  These figures come from decks aligned flush by hand:
+#   key 51 -> 510 x 263  (columns 508/512 apart, rows 266/261)
 $script:PxW = 10.0
 $script:PxH = 5.16
+$script:OffW = 0.0
+$script:OffH = 0.0
+
+function Get-DeckW([int]$k) { return [int][math]::Round(($k * $script:PxW) + $script:OffW) }
+function Get-DeckH([int]$k) { return [int][math]::Round(($k * $script:PxH) + $script:OffH) }
 
 function Measure-DeckScale {
     $proc = Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -110,19 +119,28 @@ function Measure-DeckScale {
     if ($script:__wins.Count -eq 0) { return $false }
 
     # pair each window with the deck at the same position
-    $ratW = @(); $ratH = @()
+    $pairs = @()
     foreach ($w in $script:__wins) {
         $d = $script:Decks | Where-Object {
             [math]::Abs($_.X - $w[0]) -le 12 -and [math]::Abs($_.Y - $w[1]) -le 12
         } | Select-Object -First 1
         if ($d -and $d.KeySize -gt 0) {
-            $ratW += ($w[2] / [double]$d.KeySize)
-            $ratH += ($w[3] / [double]$d.KeySize)
+            $pairs += [pscustomobject]@{ K = [int]$d.KeySize; W = [double]$w[2]; H = [double]$w[3] }
         }
     }
-    if ($ratW.Count -eq 0) { return $false }
-    $script:PxW = ($ratW | Measure-Object -Average).Average
-    $script:PxH = ($ratH | Measure-Object -Average).Average
+    $pairs = @($pairs | Sort-Object K -Unique)
+    # NOTE: disabled.  Window rectangles include invisible frame, so they
+    # cannot be used to derive visible deck size.  Left in place for diagnostics.
+    return $false
+    if ($pairs.Count -lt 2) { return $false }
+    # two distinct key sizes give the slope and intercept exactly
+    $lo = $pairs | Sort-Object K | Select-Object -First 1
+    $hi = $pairs | Sort-Object K | Select-Object -Last 1
+    if ($hi.K -eq $lo.K) { return $false }
+    $script:PxW  = ($hi.W - $lo.W) / ($hi.K - $lo.K)
+    $script:OffW = $lo.W - ($script:PxW * $lo.K)
+    $script:PxH  = ($hi.H - $lo.H) / ($hi.K - $lo.K)
+    $script:OffH = $lo.H - ($script:PxH * $lo.K)
     return $true
 }
 
@@ -154,7 +172,14 @@ function Read-Config {
         $o = Get-Content $ConfigFile -Raw | ConvertFrom-Json
         $h = @{}
         foreach ($p in $o.PSObject.Properties) {
-            $h[$p.Name] = @{ start = [int]$p.Value.start; align = [string]$p.Value.align; toggle = [int]$p.Value.toggle; layout = [string]$p.Value.layout }
+            if ($p.Name -eq '_scale') {
+                if ($p.Value.pxw -gt 0) { $script:PxW = [double]$p.Value.pxw }
+                if ($p.Value.pxh -gt 0) { $script:PxH = [double]$p.Value.pxh }
+                if ($null -ne $p.Value.offw) { $script:OffW = [double]$p.Value.offw }
+                if ($null -ne $p.Value.offh) { $script:OffH = [double]$p.Value.offh }
+                continue
+            }
+            $h[$p.Name] = @{ start = [int]$p.Value.start; align = [string]$p.Value.align; toggle = [int]$p.Value.toggle; layout = [string]$p.Value.layout; keysize = [int]$p.Value.keysize }
         }
         return $h
     } catch { return @{} }
@@ -165,8 +190,9 @@ function Write-Config {
     $h = @{}
     foreach ($m in $script:Monitors) {
         $lay = if ($script:Selection[$m.Device]) { $script:Selection[$m.Device].Name } else { '' }
-        $h[$m.Device] = @{ start = $m.Start; align = $m.Align; toggle = $m.Toggle; layout = $lay }
+        $h[$m.Device] = @{ start = $m.Start; align = $m.Align; toggle = $m.Toggle; layout = $lay; keysize = $m.KeyOverride }
     }
+    $h['_scale'] = @{ pxw = $script:PxW; pxh = $script:PxH; offw = $script:OffW; offh = $script:OffH }
     ($h | ConvertTo-Json -Depth 5) | Set-Content $ConfigFile -Encoding UTF8
 }
 
@@ -218,6 +244,7 @@ function Get-Monitors {
         $model = if ($hit) { ($hit.Name -replace '\s*\(\d+\)\s*$', '') } else { '' }
         $m | Add-Member -NotePropertyName Model -NotePropertyValue $model -Force
         $m | Add-Member -NotePropertyName SavedLayout -NotePropertyValue $(if ($c) { [string]$c.layout } else { '' }) -Force
+        $m | Add-Member -NotePropertyName KeyOverride -NotePropertyValue $(if ($c -and $c.keysize -gt 0) { [int]$c.keysize } else { 0 }) -Force
     }
     return $all
 }
@@ -226,6 +253,7 @@ function Get-Templates($mon) {
     $key = "$($mon.W)x$($mon.H)"
     switch ($key) {
         '2560x720'  { return @(
+                        [pscustomobject]@{ Name = '1 x 2'; Cols = 2; Rows = 1 }
                         [pscustomobject]@{ Name = '1 x 3'; Cols = 3; Rows = 1 }
                         [pscustomobject]@{ Name = '2 x 3'; Cols = 3; Rows = 2 } ) }
         '1920x1080' { return @(
@@ -264,6 +292,12 @@ function Get-ShortcutValue([int]$fkey) {
     return ('6,{0},{1}' -f (16777264 + ($fkey - 1)), (111 + $fkey))
 }
 
+function Get-AlignFor($mon, $tpl) {
+    # a template may pin its own slack side; otherwise use the monitor's setting
+    if ($tpl -and $tpl.PSObject.Properties['Align'] -and $tpl.Align) { return $tpl.Align }
+    return (Get-Align $mon)
+}
+
 function Get-Align($mon) {
     # Set once per monitor and saved - two panels meeting in the middle use
     # Right and Left so their decks form one continuous band.
@@ -286,34 +320,33 @@ function Get-Geometry($m, $t) {
     # plus a border.  Measured against known key sizes (88/95/96/98):
     #   width  ~= keySize * 10
     #   height ~= keySize * 5 + 16
-    # window size per keySize is measured at startup (see Measure-DeckScale)
-    $gap = 6
-    $keySize = [math]::Floor([math]::Min(($slotW - $gap) / $script:PxW, ($slotH - $gap) / $script:PxH))
-    if ($keySize -lt 20) { $keySize = 20 }
-    $deckW = [int][math]::Ceiling($keySize * $script:PxW) + $gap
-    $deckH = [int][math]::Ceiling($keySize * $script:PxH) + $gap
-
-    $blockW = $deckW * $t.Cols
-    $align = Get-Align $m
-    # the setting names where the SLACK sits, so the deck block goes opposite
-    $originX = switch ($align) {
-        'Left'  { $ux + ($uw - $blockW) }   # slack on the left, decks pushed right
-        'Right' { $ux }                     # slack on the right, decks pushed left
-        default { $ux + [math]::Floor(($uw - $blockW) / 2) }
-    }
-    # one row sits on the bottom; multiple rows spread evenly from the top of
-    # the usable area to the bottom, so rows never touch
-    if ($t.Rows -le 1) {
-        $originY = $uy + ($uh - $deckH)
-        $rowStep = 0
+    # key size is either set explicitly per monitor or derived from the slot
+    $gap = 10
+    $tplKey = 0
+    if ($t.PSObject.Properties['Key'] -and $t.Key -gt 0) { $tplKey = [int]$t.Key }
+    if ($m.KeyOverride -gt 0) {
+        $keySize = [int]$m.KeyOverride        # monitor override wins
+    } elseif ($tplKey -gt 0) {
+        $keySize = $tplKey                    # the layout's own key size
     } else {
-        $originY = $uy
-        $rowStep = [math]::Floor(($uh - $deckH) / ($t.Rows - 1))
+        $keySize = [math]::Floor([math]::Min(($slotW - $gap) / $script:PxW, ($slotH - $gap) / $script:PxH))
     }
+    if ($keySize -lt 20) { $keySize = 20 }
+    $deckW = Get-DeckW $keySize
+    $deckH = Get-DeckH $keySize
+
+    # decks are placed on an even grid of cells, top-left of each cell
+    $originX = $ux
+    $colStep = $deckW          # decks abut - no cell gaps
+    # rows run from the top down, so leftover height ends up at the bottom
+    $originY = $uy
+    $rowStep = $deckH
+    if ($t.Rows -le 1) { $rowStep = 0 }
 
     return [pscustomobject]@{
         SlotW = $slotW; SlotH = $slotH; KeySize = $keySize
-        DeckW = $deckW; DeckH = $deckH; RowStep = $rowStep
+        DeckW = $deckW; DeckH = $deckH
+        RowStep = $rowStep; ColStep = $colStep
         OriginX = $originX; OriginY = $originY
     }
 }
@@ -341,7 +374,7 @@ function Build-AllSlots {
                 $slot = [pscustomobject]@{
                     Monitor = $m.Name; Device = $m.Device
                     Index = $i + 1; Col = $col; Row = $screenRow
-                    X = $g.OriginX + ($col * $g.DeckW)
+                    X = $g.OriginX + ($col * $g.ColStep)
                     Y = $g.OriginY + ($screenRow * $g.RowStep)
                     W = $g.DeckW; H = $g.DeckH
                     SlotW = $g.SlotW; SlotH = $g.SlotH
@@ -531,14 +564,10 @@ function Draw-Wire($g, $rect, $cols, $rows, $slots, $showLabels, $align) {
     $aspect = $script:PxW / $script:PxH
     $dw = [math]::Min($rect.Width / $cols, ($rect.Height / $rows) * $aspect)
     $dh = $dw / $aspect
-    $blockW = $dw * $cols
-    if ($rows -le 1) { $rowStep = 0 } else { $rowStep = ($rect.Height - $dh) / ($rows - 1) }
-    $ox = switch ($align) {
-        'Left'  { $rect.X + ($rect.Width - $blockW) }
-        'Right' { $rect.X }
-        default { $rect.X + (($rect.Width - $blockW) / 2) }
-    }
-    $oy = if ($rows -le 1) { $rect.Y + ($rect.Height - $dh) } else { $rect.Y }
+    $ox = $rect.X
+    $oy = $rect.Y
+    $rowStep = $dh
+    $colStep = $dw
 
     $deckPen = New-Object System.Drawing.Pen ($script:Red), 1
     $deckBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(52, 120, 20, 28))
@@ -548,7 +577,7 @@ function Draw-Wire($g, $rect, $cols, $rows, $slots, $showLabels, $align) {
     for ($row = 0; $row -lt $rows; $row++) {
         for ($col = 0; $col -lt $cols; $col++) {
             $screenRow = $rows - 1 - $row
-            $x = $ox + ($col * $dw)
+            $x = $ox + ($col * $colStep)
             $y = $oy + ($screenRow * $rowStep)
             $r = New-Object System.Drawing.RectangleF($x, $y, $dw, $dh)
             $g.FillRectangle($deckBrush, $r)
@@ -583,7 +612,7 @@ $preview.Add_Paint({
     $w = [int]($m.W * $scale); $h = [int]($m.H * $scale)
     $rect = New-Object System.Drawing.Rectangle(
         [int](($preview.Width - $w) / 2), [int](($preview.Height - $h) / 2), $w, $h)
-    Draw-Wire $g $rect $t.Cols $t.Rows $script:Slots $true (Get-Align $m)
+    Draw-Wire $g $rect $t.Cols $t.Rows $script:Slots $true (Get-AlignFor $m $t)
   } catch { }
 })
 
@@ -643,7 +672,7 @@ function Build-Sources {
             $sc = [math]::Min($aw / $mm.W, $ah / $mm.H)
             $w2 = [int]($mm.W * $sc); $h2 = [int]($mm.H * $sc)
             $r2 = New-Object System.Drawing.Rectangle([int](($this.Width - $w2)/2), [int](($this.Height - $h2)/2), $w2, $h2)
-            Draw-Wire $_.Graphics $r2 $t2.Cols $t2.Rows $null $false (Get-Align $mm)
+            Draw-Wire $_.Graphics $r2 $t2.Cols $t2.Rows $null $false (Get-AlignFor $mm $t2)
         })
 
         $pick = {
@@ -821,6 +850,36 @@ function Build-Destinations {
             if ($_.KeyCode -eq 'Return') { $this.Parent.Focus() | Out-Null }
         })
         $card.Controls.Add($nud)
+
+        $lk = New-Object System.Windows.Forms.Label
+        $lk.Text = 'Key*'
+        $lk.Location = New-Object System.Drawing.Point(140, 72)
+        $lk.Size = New-Object System.Drawing.Size(30, 20)
+        $lk.ForeColor = [System.Drawing.Color]::FromArgb(150, 150, 155)
+        $card.Controls.Add($lk)
+
+        $nudK = New-Object System.Windows.Forms.NumericUpDown
+        $nudK.Location = New-Object System.Drawing.Point(172, 70)
+        $nudK.Size = New-Object System.Drawing.Size(52, 22)
+        $nudK.Minimum = 0
+        $nudK.Maximum = 400
+        $nudK.Value = $m.KeyOverride
+        $nudK.BackColor = [System.Drawing.Color]::FromArgb(24, 24, 26)
+        $nudK.ForeColor = [System.Drawing.Color]::Gainsboro
+        $nudK.Tag = @{ Mon = $m; Range = $range }
+        $commitK = {
+          try {
+            $this.Tag.Mon.KeyOverride = [int]$this.Value
+            Write-Config
+            Build-AllSlots
+            $preview.Invalidate()
+            Update-Range $this.Tag.Mon $this.Tag.Range
+            Refresh-Info
+          } catch { }
+        }
+        $nudK.Add_ValueChanged($commitK)
+        $nudK.Add_Leave($commitK)
+        $card.Controls.Add($nudK)
 
         $l4 = New-Object System.Windows.Forms.Label
         $l4.Text = 'Slack'
@@ -1059,11 +1118,7 @@ foreach ($m in $script:Monitors) {
         if ($t) { $script:Selection[$m.Device] = $t }
     }
 }
-if (Measure-DeckScale) {
-    Add-Log ("Measured deck scale: {0:N2} x {1:N2} px per key size" -f $script:PxW, $script:PxH)
-} else {
-    Add-Log "Could not measure deck windows - using defaults ($($script:PxW) x $($script:PxH))."
-}
+Add-Log ("Deck scale in use: {0:N2} x {1:N2} px per key size" -f $script:PxW, $script:PxH)
 Build-Destinations
 Build-AllSlots
 Refresh-Info
