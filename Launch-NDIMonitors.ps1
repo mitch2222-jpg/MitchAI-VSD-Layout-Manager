@@ -41,16 +41,23 @@ Write-Log '--- NDI Monitors launch'
 # ---------------------------------------------------------------- sidecar
 $script:SidecarProc = $null
 if (-not (Test-Sidecar)) {
+    # Packaged app first (what customers get), then plain Python (dev).
+    $exe = Join-Path $Root 'NDI Sidecar.exe'
     $py = @(
         (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\pythonw.exe'),
         'C:\Program Files\Python312\pythonw.exe'
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($py -and (Test-Path $Sidecar)) {
+    if (Test-Path $exe) {
+        Write-Log "Starting sidecar: $exe"
+        $script:SidecarProc = Start-Process -FilePath $exe -WorkingDirectory $Root -WindowStyle Hidden -PassThru
+    } elseif ($py -and (Test-Path $Sidecar)) {
         Write-Log "Starting sidecar: $py"
         $script:SidecarProc = Start-Process -FilePath $py -ArgumentList ('"{0}"' -f $Sidecar) -WorkingDirectory $Root -WindowStyle Hidden -PassThru
-        for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 250; if (Test-Sidecar) { break } }
     } else {
-        Write-Log 'pythonw.exe or ndi_sidecar.py not found - monitors will stay black.'
+        Write-Log 'NDI Sidecar.exe / pythonw.exe not found - monitors will stay black.'
+    }
+    if ($script:SidecarProc) {
+        for ($i = 0; $i -lt 40; $i++) { Start-Sleep -Milliseconds 250; if (Test-Sidecar) { break } }
     }
 } else {
     Write-Log 'Sidecar already running.'

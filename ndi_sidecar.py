@@ -1,17 +1,50 @@
-import ctypes, json, os, threading, time, io
+import ctypes, json, os, sys, threading, time, io
 from ctypes import c_void_p, c_char_p, c_bool, c_uint32, c_int, c_int64, c_float, POINTER, Structure, byref
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 from PIL import Image, ImageDraw
 
-DLL_PATH = r"C:\Program Files\NDI\NDI 6 Tools\Runtime\Processing.NDI.Lib.x64.dll"
-CONFIG = r"C:\MitchAI\VirtualDeck\ndi_monitors.json"
+# Folder this runs from: beside the .exe when packaged, beside the .py otherwise.
+APP_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
+CONFIG = os.path.join(APP_DIR, "ndi_monitors.json")
+LOGFILE = os.path.join(APP_DIR, "ndi-sidecar.log")
+
+# A windowed .exe has no console - send print() to a log instead of crashing.
+if sys.stdout is None or sys.stderr is None:
+    try:
+        _log = open(LOGFILE, "a", buffering=1, encoding="utf-8")
+    except Exception:
+        _log = open(os.devnull, "w")
+    sys.stdout = sys.stdout or _log
+    sys.stderr = sys.stderr or _log
+
+def find_ndi_dll():
+    """NDI Runtime (what customers install) first, then NDI Tools."""
+    names = []
+    rt = os.environ.get("NDI_RUNTIME_DIR_V6") or os.environ.get("NDI_RUNTIME_DIR_V5")
+    if rt:
+        names.append(os.path.join(rt, "Processing.NDI.Lib.x64.dll"))
+    names += [
+        r"C:\Program Files\NDI\NDI 6 Runtime\v6\Processing.NDI.Lib.x64.dll",
+        r"C:\Program Files\NDI\NDI 6 Tools\Runtime\Processing.NDI.Lib.x64.dll",
+        r"C:\Program Files\NDI\NDI 5 Runtime\v5\Processing.NDI.Lib.x64.dll",
+    ]
+    for p in names:
+        if os.path.isfile(p):
+            return p
+    return None
+
+DLL_PATH = find_ndi_dll()
 PORT = 8765
 FPS = 15
 JPEG_Q = 70
 MAX_SIZE = (640, 360)
 DEFAULTS = ["", "", ""]
 
+if not DLL_PATH:
+    print("NDI runtime not found - install NDI Tools or the NDI Runtime.")
+    raise SystemExit(2)
+print("NDI DLL: " + DLL_PATH)
 dll = ctypes.CDLL(DLL_PATH)
 
 class NDISource(Structure):
@@ -135,6 +168,8 @@ SOURCES_LOCK = threading.Lock()
 
 def finder_run():
     f = dll.NDIlib_find_create_v2(None)
+    print("finder handle: %s" % f)
+    last = -1
     while True:
         dll.NDIlib_find_wait_for_sources(f, 1000)
         n = c_uint32(0)
@@ -142,6 +177,9 @@ def finder_run():
         names = sorted(p[i].p_ndi_name.decode("utf-8", "replace") for i in range(n.value) if p[i].p_ndi_name)
         with SOURCES_LOCK:
             SOURCES[:] = names
+        if len(names) != last:
+            last = len(names)
+            print("sources: %d" % last)
 
 TEST_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>MitchAI NDI Monitors</title>
 <style>body{background:#111;color:#ddd;font-family:Segoe UI,Arial;margin:10px}

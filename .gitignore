@@ -6,3 +6,6 @@ SDRouterConfig.json
 ndi_monitors.json
 ndi_window.json
 ndi-launch.log
+build/
+ndi-sidecar.log
+NDI Sidecar.exe
