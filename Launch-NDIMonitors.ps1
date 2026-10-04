@@ -6,9 +6,9 @@
     pick its NDI source.  Does NOT touch Stream Deck, decks or profiles -
     the VSD Layout Manager handles those.
 
-    Window: thin-frame, movable and resizable; position and size are saved
-    on close to ndi_window.json beside this script.  First run defaults to
-    the top of the primary monitor.
+    Window: always opens across the top third of the primary monitor's
+    working area, directly above a VSD 2x3 deck layout.  It can be moved
+    or resized while open, but every launch lands in the same place.
     Log: ndi-launch.log beside this script.
 #>
 
@@ -18,7 +18,6 @@ Add-Type -AssemblyName System.Drawing
 $Root    = $PSScriptRoot
 $Sidecar = Join-Path $Root 'ndi_sidecar.py'
 $LogFile = Join-Path $Root 'ndi-launch.log'
-$WinFile = Join-Path $Root 'ndi_window.json'
 $script:NdiBase = 'http://127.0.0.1:8765'
 
 function Write-Log([string]$t) {
@@ -64,19 +63,12 @@ if (-not (Test-Sidecar)) {
 }
 
 # ---------------------------------------------------------------- window bounds
+# Top third of the primary monitor, full width, every launch.
 $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-$defW = $wa.Width
-$defH = [int][math]::Min(400, [math]::Floor($wa.Width / 3 * 9 / 16) + 24)
-$bx = $wa.X; $by = $wa.Y; $bw = $defW; $bh = $defH
-try {
-    if (Test-Path $WinFile) {
-        $s = Get-Content $WinFile -Raw | ConvertFrom-Json
-        $r = New-Object System.Drawing.Rectangle([int]$s.x, [int]$s.y, [int]$s.w, [int]$s.h)
-        # only reuse it if it is still on a connected screen
-        $onScreen = [System.Windows.Forms.Screen]::AllScreens | Where-Object { $_.WorkingArea.IntersectsWith($r) }
-        if ($onScreen -and $r.Width -ge 300 -and $r.Height -ge 100) { $bx = $r.X; $by = $r.Y; $bw = $r.Width; $bh = $r.Height }
-    }
-} catch {}
+$bx = $wa.X
+$by = $wa.Y
+$bw = $wa.Width
+$bh = [int][math]::Floor($wa.Height / 3)
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'MitchAI NDI Monitors'
@@ -200,11 +192,6 @@ $script:NdiTimer.Add_Tick({
 $form.Add_Shown({ Update-NdiLabels; $script:NdiTimer.Start() })
 $form.Add_FormClosing({
     $script:NdiTimer.Stop()
-    if ($form.WindowState -eq 'Normal') {
-        try {
-            @{ x = $form.Left; y = $form.Top; w = $form.Width; h = $form.Height } | ConvertTo-Json | Set-Content $WinFile -Encoding ASCII
-        } catch {}
-    }
     if ($script:SidecarProc -and -not $script:SidecarProc.HasExited) {
         try { Stop-Process -Id $script:SidecarProc.Id -Force -ErrorAction SilentlyContinue } catch {}
         Write-Log 'Sidecar stopped.'
