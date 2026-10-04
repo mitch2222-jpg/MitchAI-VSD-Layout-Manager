@@ -249,6 +249,47 @@ function Get-Monitors {
     return $all
 }
 
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+
+[ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"),
+ InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IDesktopWallpaper {
+    void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID,
+                      [MarshalAs(UnmanagedType.LPWStr)] string wallpaper);
+    [return: MarshalAs(UnmanagedType.LPWStr)]
+    string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID);
+    [return: MarshalAs(UnmanagedType.LPWStr)]
+    string GetMonitorDevicePathAt(uint monitorIndex);
+    uint GetMonitorDevicePathCount();
+    SDRect GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorID);
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct SDRect { public int Left, Top, Right, Bottom; }
+
+[ComImport, Guid("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD")]
+public class DesktopWallpaperClass { }
+"@ -ErrorAction SilentlyContinue
+
+# Windows can hold a different wallpaper per monitor via IDesktopWallpaper.
+# Its monitor IDs are device paths, not DISPLAY names, so match on screen rect.
+function Set-MonitorWallpaper($mon, [string]$path) {
+    $dw = [IDesktopWallpaper](New-Object DesktopWallpaperClass)
+    $n = $dw.GetMonitorDevicePathCount()
+    for ($i = 0; $i -lt $n; $i++) {
+        $id = $dw.GetMonitorDevicePathAt([uint32]$i)
+        if (-not $id) { continue }
+        try { $r = $dw.GetMonitorRECT($id) } catch { continue }
+        if ($r.Left -eq $mon.X -and $r.Top -eq $mon.Y) {
+            $dw.SetWallpaper($id, $path)
+            return $true
+        }
+    }
+    return $false
+}
+
 function Get-Templates($mon) {
     $key = "$($mon.W)x$($mon.H)"
     switch ($key) {
@@ -259,6 +300,8 @@ function Get-Templates($mon) {
         '1920x1080' { return @(
                         [pscustomobject]@{ Name = '2 x 2'; Cols = 2; Rows = 2 }
                         [pscustomobject]@{ Name = '3 x 3'; Cols = 3; Rows = 3 }
+                        [pscustomobject]@{ Name = '2 x 3'; Cols = 3; Rows = 2; RowOffset = 1 }
+                        [pscustomobject]@{ Name = '3 x 3 open top'; Cols = 3; Rows = 3; Skip = @('0,1') }
                         [pscustomobject]@{ Name = '4 x 4'; Cols = 4; Rows = 4 } ) }
         '3840x2160' { return @(
                         [pscustomobject]@{ Name = '2 x 2'; Cols = 2; Rows = 2 }
@@ -336,10 +379,21 @@ function Get-Geometry($m, $t) {
     $deckH = Get-DeckH $keySize
 
     # decks are placed on an even grid of cells, top-left of each cell
-    $originX = $ux
+    # place the deck block against the Align side; leftover width goes to the other side
+    $blockW = $deckW * $t.Cols
+    $slackX = [math]::Max(0, $uw - $blockW)
+    switch (Get-AlignFor $m $t) {
+        'Right'  { $originX = $ux + $slackX }
+        'Left'   { $originX = $ux }
+        default  { $originX = $ux + [math]::Floor($slackX / 2) }
+    }
     $colStep = $deckW          # decks abut - no cell gaps
-    # rows run from the top down, so leftover height ends up at the bottom
-    $originY = $uy
+    # rows run from the top down, so leftover height ends up at the bottom.
+    # RowOffset pushes the block down by whole deck heights, so a layout with
+    # fewer rows keeps the remaining rows exactly where the taller one had them.
+    $rowOffset = 0
+    if ($t.PSObject.Properties['RowOffset'] -and $t.RowOffset -gt 0) { $rowOffset = [int]$t.RowOffset }
+    $originY = $uy + ($rowOffset * $deckH)
     $rowStep = $deckH
     if ($t.Rows -le 1) { $rowStep = 0 }
 
@@ -369,6 +423,8 @@ function Build-AllSlots {
         for ($row = 0; $row -lt $t.Rows; $row++) {          # row 0 = bottom
             for ($col = 0; $col -lt $t.Cols; $col++) {
                 $screenRow = $t.Rows - 1 - $row
+                # a template may leave cells empty - no slot, no deck used
+                if ($t.PSObject.Properties['Skip'] -and ($t.Skip -contains "$screenRow,$col")) { continue }
                 $deck = if ($idx -lt $script:Decks.Count) { $script:Decks[$idx].Name } else { $null }
                 if ($deck) { $used += $deck }
                 $slot = [pscustomobject]@{
@@ -553,7 +609,7 @@ $form.Controls.Add($log)
 function Add-Log([string]$t) { $log.AppendText($t + "`r`n"); $log.SelectionStart = $log.TextLength; $log.ScrollToCaret() }
 
 # ---------------------------------------------------------------- wireframe drawing
-function Draw-Wire($g, $rect, $cols, $rows, $slots, $showLabels, $align) {
+function Draw-Wire($g, $rect, $cols, $rows, $slots, $showLabels, $align, $rowOffset = 0, $skip = @()) {
     $bg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(24,24,26))
     $g.FillRectangle($bg, $rect)
     $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(90,90,96)), 1
@@ -565,7 +621,7 @@ function Draw-Wire($g, $rect, $cols, $rows, $slots, $showLabels, $align) {
     $dw = [math]::Min($rect.Width / $cols, ($rect.Height / $rows) * $aspect)
     $dh = $dw / $aspect
     $ox = $rect.X
-    $oy = $rect.Y
+    $oy = $rect.Y + ($rowOffset * $dh)
     $rowStep = $dh
     $colStep = $dw
 
@@ -577,6 +633,7 @@ function Draw-Wire($g, $rect, $cols, $rows, $slots, $showLabels, $align) {
     for ($row = 0; $row -lt $rows; $row++) {
         for ($col = 0; $col -lt $cols; $col++) {
             $screenRow = $rows - 1 - $row
+            if ($skip -contains "$screenRow,$col") { continue }
             $x = $ox + ($col * $colStep)
             $y = $oy + ($screenRow * $rowStep)
             $r = New-Object System.Drawing.RectangleF($x, $y, $dw, $dh)
@@ -612,7 +669,9 @@ $preview.Add_Paint({
     $w = [int]($m.W * $scale); $h = [int]($m.H * $scale)
     $rect = New-Object System.Drawing.Rectangle(
         [int](($preview.Width - $w) / 2), [int](($preview.Height - $h) / 2), $w, $h)
-    Draw-Wire $g $rect $t.Cols $t.Rows $script:Slots $true (Get-AlignFor $m $t)
+    $ro = if ($t.PSObject.Properties['RowOffset']) { [int]$t.RowOffset } else { 0 }
+    $sk = if ($t.PSObject.Properties['Skip']) { $t.Skip } else { @() }
+    Draw-Wire $g $rect $t.Cols $t.Rows $script:Slots $true (Get-AlignFor $m $t) $ro $sk
   } catch { }
 })
 
@@ -672,7 +731,9 @@ function Build-Sources {
             $sc = [math]::Min($aw / $mm.W, $ah / $mm.H)
             $w2 = [int]($mm.W * $sc); $h2 = [int]($mm.H * $sc)
             $r2 = New-Object System.Drawing.Rectangle([int](($this.Width - $w2)/2), [int](($this.Height - $h2)/2), $w2, $h2)
-            Draw-Wire $_.Graphics $r2 $t2.Cols $t2.Rows $null $false (Get-AlignFor $mm $t2)
+            $ro2 = if ($t2.PSObject.Properties['RowOffset']) { [int]$t2.RowOffset } else { 0 }
+            $sk2 = if ($t2.PSObject.Properties['Skip']) { $t2.Skip } else { @() }
+            Draw-Wire $_.Graphics $r2 $t2.Cols $t2.Rows $null $false (Get-AlignFor $mm $t2) $ro2 $sk2
         })
 
         $pick = {
@@ -810,8 +871,31 @@ function Build-Destinations {
 
         $range = New-Object System.Windows.Forms.Label
         $ms = @($script:AllSlots | Where-Object { $_.Device -eq $m.Device })
+        $bg = New-Object System.Windows.Forms.Button
+        $bg.Text = 'Wallpaper'
+        $bg.Location = New-Object System.Drawing.Point(160, 148)
+        $bg.Size = New-Object System.Drawing.Size(82, 22)
+        $bg.FlatStyle = 'Flat'
+        $bg.BackColor = [System.Drawing.Color]::FromArgb(52, 52, 58)
+        $bg.ForeColor = [System.Drawing.Color]::Gainsboro
+        $bg.Tag = $m
+        $bg.Add_Click({
+          try {
+            $dlg = New-Object System.Windows.Forms.OpenFileDialog
+            $dlg.Filter = 'Images|*.jpg;*.jpeg;*.png;*.bmp'
+            $dlg.Title = "Background for $($this.Tag.Name)"
+            if ($dlg.ShowDialog() -ne 'OK') { return }
+            if (Set-MonitorWallpaper $this.Tag $dlg.FileName) {
+                Add-Log "$($this.Tag.Name): background set"
+            } else {
+                Add-Log "$($this.Tag.Name): could not match monitor for wallpaper"
+            }
+          } catch { Add-Log "ERROR (wallpaper): $($_.Exception.Message)" }
+        })
+        $card.Controls.Add($bg)
+
         $range.Location = New-Object System.Drawing.Point(10, 150)
-        $range.Size = New-Object System.Drawing.Size(230, 18)
+        $range.Size = New-Object System.Drawing.Size(146, 18)
         $range.ForeColor = [System.Drawing.Color]::FromArgb(210, 120, 130)
         $card.Controls.Add($range)
 

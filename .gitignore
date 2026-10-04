@@ -3,3 +3,6 @@ SDRouterConfig.json
 *.bak
 
 *.streamDeckProfile
+ndi_monitors.json
+ndi_window.json
+ndi-launch.log
