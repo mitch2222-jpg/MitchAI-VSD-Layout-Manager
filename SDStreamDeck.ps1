@@ -66,6 +66,51 @@ function Invoke-EngineScript([string]$Path, [string]$ArgLine) {
     return [pscustomobject]@{ Out = $o; Err = $errTask.Result; Code = $pr.ExitCode }
 }
 
+# Same, but each output line goes to $OnLine as it arrives and the window
+# keeps painting and moving.  Lines are read through async tasks polled from
+# this (UI) thread, so no PowerShell code ever runs on another thread.
+function Invoke-EngineScriptLive([string]$Path, [string]$ArgLine, [scriptblock]$OnLine) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName  = 'powershell.exe'
+    $psi.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $Path, $ArgLine)
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError  = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow  = $true
+    $pr = [System.Diagnostics.Process]::Start($psi)
+    $outText = New-Object System.Text.StringBuilder
+    $errText = New-Object System.Text.StringBuilder
+    $tOut = $pr.StandardOutput.ReadLineAsync()
+    $tErr = $pr.StandardError.ReadLineAsync()
+    while ($tOut -or $tErr) {
+        $got = $false
+        if ($tOut -and $tOut.IsCompleted) {
+            $got = $true
+            $line = $tOut.Result
+            if ($null -eq $line) { $tOut = $null }
+            else {
+                [void]$outText.AppendLine($line)
+                if ($OnLine) { & $OnLine $line }
+                $tOut = $pr.StandardOutput.ReadLineAsync()
+            }
+        }
+        if ($tErr -and $tErr.IsCompleted) {
+            $got = $true
+            $line = $tErr.Result
+            if ($null -eq $line) { $tErr = $null }
+            else {
+                [void]$errText.AppendLine($line)
+                if ($OnLine) { & $OnLine $line }
+                $tErr = $pr.StandardError.ReadLineAsync()
+            }
+        }
+        [System.Windows.Forms.Application]::DoEvents()
+        if (-not $got) { Start-Sleep -Milliseconds 50 }
+    }
+    $pr.WaitForExit()
+    return [pscustomobject]@{ Out = $outText.ToString(); Err = $errText.ToString(); Code = $pr.ExitCode }
+}
+
 function Get-DevicesStamp {
     try {
         $v = (Get-ItemProperty -Path 'HKCU:\Software\Elgato Systems GmbH\StreamDeck' -Name 'Devices' -ErrorAction Stop).Devices
@@ -251,6 +296,9 @@ function Invoke-WithStreamDeckClosed {
 }
 
 Export-ModuleMember -Function Get-StreamDeckProcess, Find-StreamDeckExe, Invoke-EngineScript,
-    Get-DevicesStamp, Wait-StreamDeckQuit, Start-StreamDeckApp, Invoke-WithStreamDeckClosed
+    Invoke-EngineScriptLive, Get-DevicesStamp, Wait-StreamDeckQuit, Start-StreamDeckApp,
+    Invoke-WithStreamDeckClosed
 
-} | Import-Module
+# global, so other modules (SDSetupPanel) can call these whichever scope
+# dot-sourced this file
+} | Import-Module -Global

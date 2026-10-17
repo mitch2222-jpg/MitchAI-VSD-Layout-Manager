@@ -20,6 +20,9 @@
       .\SDProfiles.ps1 -Kit "D:\Kits\MitchAI OZ V1.47.streamDeckProfile" -All -WhatIf
       .\SDProfiles.ps1 -Kit "D:\Kits\3P Tag & Play V1.5.streamDeckProfile" -All -AddOnly
       .\SDProfiles.ps1 -Kit "D:\Kits\MitchAI OZ V1.47.streamDeckProfile" -Device "Virtual Stream Deck 1?"
+      .\SDProfiles.ps1 -Kit "D:\Kits\MitchAI OZ V1.47.streamDeckProfile" -DeckNumbers "1,2,5-7"
+      (-DeckNumbers is how the router panel passes a selection: powershell -File
+       cannot pass a list of names)
 
     Undo: SDDeck.ps1 -Restore <the .reg>, then delete the folders listed in the
     StreamDeck-Assign json.
@@ -31,6 +34,7 @@
 param(
     [Parameter(Mandatory = $true)] [string] $Kit,
     [string[]] $Device,
+    [string]   $DeckNumbers,
     [switch]   $All,
     [switch]   $AddOnly,
     [switch]   $WhatIf,
@@ -182,12 +186,27 @@ function Test-ProfileCopy($copy, [int]$srcPages, [string]$deviceUuid) {
 
 # ================================================================ plan
 if (-not (Test-Path -LiteralPath $Kit)) { throw "Kit file not found: $Kit" }
-if (-not $All -and -not $Device) { throw 'Use -All or -Device "Virtual Stream Deck N".' }
+if (-not $All -and -not $Device -and -not $DeckNumbers) { throw 'Use -All, -Device "Virtual Stream Deck N" or -DeckNumbers "1,2,5-7".' }
 $kitInfo = Read-KitInfo $Kit
 $decks = @(Get-SurveyDecks)
 
 $targets = @()
 if ($All) { $targets = $decks }
+elseif ($DeckNumbers) {
+    $nums = @()
+    foreach ($part in ($DeckNumbers -split ',')) {
+        $part = $part.Trim()
+        if (-not $part) { continue }
+        if ($part -match '^(\d+)-(\d+)$') { $nums += [int]$Matches[1]..[int]$Matches[2] }
+        elseif ($part -match '^\d+$') { $nums += [int]$part }
+        else { throw "Bad -DeckNumbers part: '$part'" }
+    }
+    foreach ($n in @($nums | Sort-Object -Unique)) {
+        $hit = @($decks | Where-Object { $_.Num -eq $n })
+        if ($hit.Count -eq 0) { throw "No Virtual Stream Deck $n on this machine." }
+        $targets += $hit
+    }
+}
 else {
     foreach ($pat in $Device) {
         $hit = @($decks | Where-Object { $_.Name -like $pat })

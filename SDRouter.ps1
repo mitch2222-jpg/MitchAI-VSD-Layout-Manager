@@ -52,6 +52,17 @@ if (-not $StreamDeckExe) {
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
 
+# Deck Setup panel + the quit/relaunch flow it uses.  Both load as modules,
+# so nothing in them can shadow the router's own variables.
+$script:SetupReady = $false
+try {
+    . (Join-Path $PSScriptRoot 'SDStreamDeck.ps1')
+    . (Join-Path $PSScriptRoot 'SDSetupPanel.ps1')
+    $script:SetupReady = $true
+} catch {
+    $script:SetupError = $_.Exception.Message
+}
+
 if (-not $LogoFile) {
     $LogoFile = @(
         (Join-Path $PSScriptRoot 'MitchAI_OZ_logo_Rectable_Version.png'),
@@ -583,6 +594,16 @@ $btnHide.FlatStyle = 'Flat'
 $btnHide.BackColor = [System.Drawing.Color]::FromArgb(52, 52, 58)
 $btnHide.ForeColor = [System.Drawing.Color]::Gainsboro
 $form.Controls.Add($btnHide)
+
+$btnSetup = New-Object System.Windows.Forms.Button
+$btnSetup.Text = 'DECK SETUP'
+$btnSetup.Location = New-Object System.Drawing.Point(1110, 626)
+$btnSetup.Size = New-Object System.Drawing.Size(208, 26)
+$btnSetup.FlatStyle = 'Flat'
+$btnSetup.BackColor = [System.Drawing.Color]::FromArgb(52, 52, 58)
+$btnSetup.ForeColor = [System.Drawing.Color]::Gainsboro
+$btnSetup.Enabled = $script:SetupReady
+$form.Controls.Add($btnSetup)
 
 $btnTake = New-Object System.Windows.Forms.Button
 $btnTake.Text = 'TAKE'
@@ -1191,10 +1212,21 @@ $btnHide.Add_Click({
     Invoke-Write $plan "--- HIDE decks above $cut  ($($plan.Count) deck(s))"
 })
 
+$btnSetup.Add_Click({
+  try {
+    $r = Show-DeckSetupPanel -Owner $form -DeckEngine $Engine `
+            -ProfileEngine (Join-Path $PSScriptRoot 'SDProfiles.ps1') `
+            -KitsDir (Join-Path $PSScriptRoot 'Kits') `
+            -ConfigFile (Join-Path $PSScriptRoot 'SDSetupConfig.json')
+    if ($r.Changed) { Add-Log 'Deck setup changed decks - rescanning.'; $btnRefresh.PerformClick() }
+  } catch { Add-Log "ERROR (deck setup): $($_.Exception.Message)" }
+})
+
 # ---------------------------------------------------------------- start
 $script:Monitors = @(Get-Monitors)
 $script:Decks    = @(Get-Decks)
 Add-Log "Engine: $Engine"
+if (-not $script:SetupReady) { Add-Log "Deck Setup unavailable: $($script:SetupError)" }
 Add-Log "$($script:Monitors.Count) monitor(s), $($script:Decks.Count) virtual deck(s)"
 foreach ($m in $script:Monitors) {
     if ($m.SavedLayout) {

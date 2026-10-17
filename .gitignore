@@ -1,5 +1,6 @@
 SDPresets.json
 SDRouterConfig.json
+SDSetupConfig.json
 *.bak
 
 *.streamDeckProfile
