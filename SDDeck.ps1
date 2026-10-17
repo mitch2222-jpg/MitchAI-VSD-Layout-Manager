@@ -27,6 +27,11 @@
       .\SDDeck.ps1 -Device "Virtual Stream Deck 4" -PosX -2048 -PosY 1082
       .\SDDeck.ps1 -All -Opacity 0.85 -WhatIf
 
+    Usage - deck setup (grid + background):
+      .\SDDeck.ps1 -Survey
+      .\SDDeck.ps1 -All -Grid 8x4 -BackgroundColor 4278190080 -WhatIf
+      (grid is columns x rows; black = 4278190080 = 0xFF000000)
+
     Usage - presets (capture every field, not just size):
       .\SDDeck.ps1 -SavePreset "Game Day"
       .\SDDeck.ps1 -ListPresets
@@ -57,6 +62,7 @@ param(
     [string]   $HideEmptyKeys,
     [double]   $Opacity = -1,
     [int64]    $BackgroundColor = -1,
+    [string]   $Grid,
     [string]   $Shortcut,
     [string]   $Profile,
     [switch]   $ListProfiles,
@@ -73,6 +79,7 @@ param(
     [string]   $Restore,
     [string]   $ApplyPlan,
     [switch]   $Screens,
+    [switch]   $Survey,
     [switch]   $ListBackups,
     [string]   $BackupPath = 'C:\MitchAI-Backups',
     [string]   $PresetFile = 'C:\MitchAI\VirtualDeck\SDPresets.json',
@@ -197,6 +204,43 @@ function Set-DeckJson([byte[]]$d, [int]$lenOff, [int]$oldLen, [string]$json) {
     return ,$out.ToArray()
 }
 
+# map_dev_crop_layout is a QSize:  u32 type=21 | u32 columns | u32 rows.
+# Fixed length, so a grid edit overwrites 8 bytes in place.
+# Anything unexpected throws - an Elgato format change must not be written over.
+function Get-GridFields([byte[]]$d) {
+    $kGrid = New-QKey 'map_dev_crop_layout'
+    $out = @()
+    foreach ($h in (Find-All $d $kGrid)) {
+        $p = $h + $kGrid.Length
+        $vt = Get-BE32 $d $p
+        if ($vt -ne 21) { throw "map_dev_crop_layout at $h has type $vt, expected 21 (QSize) - format changed." }
+        $gc = Get-BE32 $d ($p + 4)
+        $gr = Get-BE32 $d ($p + 8)
+        if ($gc -lt 1 -or $gc -gt 32 -or $gr -lt 1 -or $gr -gt 32) { throw "Grid ${gc}x${gr} at $h is out of range - format changed." }
+        $out += [pscustomobject]@{ Pos = $h; Off = $p + 4; Cols = $gc; Rows = $gr }
+    }
+    return $out
+}
+
+# A grid field belongs to the device record it sits in: from that record's
+# DeviceName to the next one.  Decks with no grid field are left out.
+function Get-DeckGridMap([byte[]]$d, $decks) {
+    $nameHits = @(Find-All $d (New-QKey 'DeviceName'))
+    $grids = @(Get-GridFields $d)
+    $map = @{}
+    foreach ($dk in $decks) {
+        $start = -1; $end = $d.Length
+        foreach ($n in $nameHits) {
+            if ($n -lt $dk.LenOffset) { $start = $n } else { $end = $n; break }
+        }
+        if ($start -lt 0) { continue }
+        $mine = @($grids | Where-Object { $_.Pos -gt $start -and $_.Pos -lt $end })
+        if ($mine.Count -gt 1) { throw "$($dk.Name) has $($mine.Count) grid fields - format changed." }
+        if ($mine.Count -eq 1) { $map[$dk.Name] = $mine[0] }
+    }
+    return $map
+}
+
 # ================================================================ JSON field edits
 # Targeted regex per field so everything else stays byte-for-byte identical.
 function Edit-Json([string]$json, [hashtable]$edits) {
@@ -264,6 +308,49 @@ function Resolve-Profile($deck, [string]$want) {
     return $hit[0].Guid.ToLower()
 }
 
+# Every profile folder's manifest, read once.  Keyed by lowercase GUID.
+function Get-ProfileIndex {
+    $idx = @{}
+    if (-not (Test-Path $script:ProfilesRoot)) { return $idx }
+    foreach ($dir in (Get-ChildItem $script:ProfilesRoot -Directory -Filter '*.sdProfile')) {
+        $f = Join-Path $dir.FullName 'manifest.json'
+        if (-not (Test-Path $f)) { continue }
+        try { $m = Get-Content $f -Raw | ConvertFrom-Json } catch { continue }
+        $id = ($dir.Name -replace '\.sdProfile$','').ToLower()
+        $idx[$id] = [pscustomobject]@{
+            Guid = $id; Name = $m.Name
+            Model = "$($m.Device.Model)"; DeviceUUID = "$($m.Device.UUID)"
+        }
+    }
+    return $idx
+}
+
+# Virtual decks only, with grid, background and the profile they open on.
+# The device UUID comes from that profile's manifest: a deck has no UUID of
+# its own in the registry.
+function Get-VirtualDecks([byte[]]$d) {
+    $decks = @(Get-Decks $d | Where-Object { $_.Name -like 'Virtual Stream Deck*' })
+    $grids = Get-DeckGridMap $d $decks
+    $profs = Get-ProfileIndex
+    foreach ($dk in $decks) {
+        $g  = $grids[$dk.Name]
+        $pr = if ($dk.Profile) { $profs[$dk.Profile] } else { $null }
+        $bg = if ($dk.Json -match '"backgroundColor"\s*:\s*(\d+)') { [int64]$Matches[1] } else { $null }
+        $pn = if ($pr) { $pr.Name } elseif ($dk.Profile) { '(folder missing)' } else { '' }
+        $num = if ($dk.Name -match '(\d+)\s*$') { [int]$Matches[1] } else { 0 }
+        $dk | Add-Member -Force -NotePropertyMembers @{
+            Num         = $num
+            GridOff     = $(if ($g) { $g.Off } else { -1 })
+            Cols        = $(if ($g) { $g.Cols } else { $null })
+            Rows        = $(if ($g) { $g.Rows } else { $null })
+            Background  = $bg
+            DeviceUUID  = $(if ($pr) { $pr.DeviceUUID } else { '' })
+            ProfileName = $pn
+        }
+    }
+    return ($decks | Sort-Object Num)
+}
+
 function Get-Edits {
     $e = @{}
     if ($PSBoundParameters.ContainsKey('KeySize')) {
@@ -277,6 +364,11 @@ function Get-Edits {
         $e['opacity'] = $Opacity.ToString([System.Globalization.CultureInfo]::InvariantCulture)
     }
     if ($BackgroundColor -ge 0) { $e['backgroundColor'] = $BackgroundColor }
+    if ($Grid) {
+        # MitchAI decks are always 8 columns x 4 rows - nothing else is supported
+        if ($Grid.Trim().ToLower() -ne '8x4') { throw "-Grid only accepts 8x4 (columns x rows)." }
+        $e['grid'] = '8x4'
+    }
     if ($Shortcut) {
         # Qt: F1 = 0x01000030 = 16777264, consecutive to F24.  Windows VK: F1 = 112.
         # "no shortcut" sentinel as written by Stream Deck itself: qtKey 33554431, vkey -1.
@@ -353,6 +445,12 @@ function Invoke-Plan([hashtable]$plan, [string]$label) {
     $todo    = @()      # per-deck summary for reporting
     $missing = @()
 
+    # grid fields are only parsed when a grid edit is asked for, so a format
+    # change there cannot block ordinary layout writes
+    $hasGrid = @($plan.Values | Where-Object { $_ -is [hashtable] -and $_.ContainsKey('grid') }).Count -gt 0
+    $gridMap = @{}
+    if ($hasGrid) { $gridMap = Get-DeckGridMap $d $decks }
+
     foreach ($k in $plan.Keys) {
         $m = @($decks | Where-Object { $_.Name -eq $k })
         if ($m.Count -eq 0) { $missing += $k; continue }
@@ -378,6 +476,13 @@ function Invoke-Plan([hashtable]$plan, [string]$label) {
             $edits.Remove('profile')
         }
 
+        $grid = $null
+        if ($edits.ContainsKey('grid')) {
+            $grid = ([string]$edits['grid']).Trim().ToLower()
+            $edits = $edits.Clone()
+            $edits.Remove('grid')
+        }
+
         if ($edits.Count -gt 0) {
             $want = [string](Edit-Json $cur.Json $edits)
             if ($want -ne $cur.Json) {
@@ -393,6 +498,17 @@ function Invoke-Plan([hashtable]$plan, [string]$label) {
             $note += "profile -> $($prof.Substring(0,8))"
         }
 
+        if ($grid) {
+            # MitchAI decks are always 8 columns x 4 rows - nothing else is supported
+            if ($grid -ne '8x4') { throw "Grid '$grid' for $($cur.Name) - only 8x4 is supported." }
+            $cg = $gridMap[$cur.Name]
+            if (-not $cg) { throw "$($cur.Name) has no grid field - cannot set its grid." }
+            if ($cg.Cols -ne 8 -or $cg.Rows -ne 4) {
+                $patches += [pscustomobject]@{ Off = $cg.Off; Len = 8; New = '8x4'; Deck = $cur.Name; Kind = 'grid'; Cols = 8; Rows = 4 }
+                $note += "grid $($cg.Cols)x$($cg.Rows) -> 8x4"
+            }
+        }
+
         if ($note.Count -gt 0) { $todo += [pscustomobject]@{ Deck = $cur; Note = ($note -join ', ') } }
     }
 
@@ -405,21 +521,40 @@ function Invoke-Plan([hashtable]$plan, [string]$label) {
     }
     if ($patches.Count -eq 0) { Write-Host 'Nothing to do.' -ForegroundColor Yellow; return }
 
-    # highest offset first so earlier offsets stay valid
-    $newD = $d
-    foreach ($pt in ($patches | Sort-Object Off -Descending)) {
+    # grid patches first: same length, overwritten in place on a copy, so every
+    # offset stays valid.  Then strings, highest offset first.
+    $newD = New-Object byte[] $d.Length
+    [Array]::Copy([byte[]]$d, $newD, $d.Length)
+    foreach ($pt in @($patches | Where-Object { $_.Kind -eq 'grid' })) {
+        [Array]::Copy([byte[]](Set-BE32 $pt.Cols), 0, $newD, $pt.Off, 4)
+        [Array]::Copy([byte[]](Set-BE32 $pt.Rows), 0, $newD, $pt.Off + 4, 4)
+    }
+    foreach ($pt in ($patches | Where-Object { $_.Kind -ne 'grid' } | Sort-Object Off -Descending)) {
         $newD = Set-DeckJson $newD $pt.Off $pt.Len $pt.New
     }
     $newRaw = Compress-Blob $newD
 
     $check = $null
-    try   { $check = @(Get-Decks (Expand-Blob $newRaw)) }
+    try   { $checkD = Expand-Blob $newRaw; $check = @(Get-Decks $checkD) }
     catch { throw "Rebuilt blob failed to re-parse: $($_.Exception.Message). Nothing written." }
     if ($check.Count -ne $decks.Count) { throw "Deck count changed. Nothing written." }
 
-    $wantUi = @{}; $wantProf = @{}
+    $wantUi = @{}; $wantProf = @{}; $wantGrid = @{}
     foreach ($pt in $patches) {
-        if ($pt.Kind -eq 'ui') { $wantUi[$pt.Deck] = $pt.New } else { $wantProf[$pt.Deck] = $pt.New }
+        if ($pt.Kind -eq 'ui') { $wantUi[$pt.Deck] = $pt.New }
+        elseif ($pt.Kind -eq 'grid') { $wantGrid[$pt.Deck] = $pt.New }
+        else { $wantProf[$pt.Deck] = $pt.New }
+    }
+    if ($hasGrid) {
+        $checkGrid = $null
+        try   { $checkGrid = Get-DeckGridMap $checkD $check }
+        catch { throw "Rebuilt blob grid fields failed to re-parse: $($_.Exception.Message). Nothing written." }
+        foreach ($o in $decks) {
+            if (-not $gridMap.ContainsKey($o.Name)) { continue }
+            $expGrid = if ($wantGrid.ContainsKey($o.Name)) { $wantGrid[$o.Name] } else { "$($gridMap[$o.Name].Cols)x$($gridMap[$o.Name].Rows)" }
+            $got = $checkGrid[$o.Name]
+            if (-not $got -or "$($got.Cols)x$($got.Rows)" -ne $expGrid) { throw "Verify failed on '$($o.Name)' (grid). Nothing written." }
+        }
     }
     foreach ($o in $decks) {
         $n = @($check | Where-Object { $_.Name -eq $o.Name })[0]
@@ -442,10 +577,18 @@ function Invoke-Plan([hashtable]$plan, [string]$label) {
         if (-not (Test-Path $BackupPath)) { New-Item -ItemType Directory -Path $BackupPath | Out-Null }
         $bak = Join-Path $BackupPath ("StreamDeck-Devices-{0}.reg" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
         reg export $RegPathX $bak /y | Out-Null
+        if (-not (Test-Path $bak) -or (Get-Item $bak).Length -eq 0) { throw "Backup failed ($bak). Nothing written." }
         Write-Host "Backup: $bak"
     }
     Set-ItemProperty -Path $RegPath -Name 'Devices' -Value $newRaw -Type Binary
-    Write-Host "Written - $($todo.Count) deck(s) changed." -ForegroundColor Green
+
+    # read back what Windows actually stored
+    $back = [byte[]](Get-ItemProperty -Path $RegPath -Name 'Devices').Devices
+    if ([Convert]::ToBase64String($back) -ne [Convert]::ToBase64String([byte[]]$newRaw)) {
+        $how = if ($bak) { "Restore with: -Restore `"$bak`"" } else { 'No backup was taken (-NoBackup).' }
+        throw "Read-back mismatch - the registry does not hold what was written. $how"
+    }
+    Write-Host "Written - $($todo.Count) deck(s) changed, read-back verified." -ForegroundColor Green
 }
 
 # ================================================================ selection
@@ -570,6 +713,17 @@ if ($ListProfiles) {
             $mark = if ($pr.Guid -like "$($dk.Profile)*") { '*' } else { ' ' }
             Write-Host ("  {0} {1,-34} app='{2}'  {3}" -f $mark, $pr.Name, $pr.App, $pr.Guid.Substring(0,8))
         }
+    }
+    return
+}
+
+if ($Survey) {
+    # pipe-delimited for the router and SDProfiles.ps1; Write-Output so it can
+    # be captured in-process too.  Profile name last so a '|' in it is harmless.
+    $rawBytes = (Get-ItemProperty -Path $RegPath -Name 'Devices').Devices
+    foreach ($v in @(Get-VirtualDecks (Expand-Blob $rawBytes))) {
+        Write-Output ('DECK|{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $v.Name, $v.Cols, $v.Rows,
+            $v.Background, $v.Profile, $v.DeviceUUID, $v.ProfileName)
     }
     return
 }
