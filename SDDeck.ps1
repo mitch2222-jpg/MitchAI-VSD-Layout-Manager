@@ -571,7 +571,7 @@ function Invoke-Plan([hashtable]$plan, [string]$label) {
 
     if (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue) {
         Write-Host 'Stream Deck is running. Quit it from the system tray first - it rewrites Devices on exit.' -ForegroundColor Red
-        return
+        exit 2
     }
     if (-not $NoBackup) {
         if (-not (Test-Path $BackupPath)) { New-Item -ItemType Directory -Path $BackupPath | Out-Null }
@@ -740,7 +740,7 @@ if ($Restore) {
     if (-not (Test-Path $Restore)) { throw "Backup not found: $Restore" }
     if (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue) {
         Write-Host 'Stream Deck is running. Quit it from the system tray first.' -ForegroundColor Red
-        return
+        exit 2
     }
     reg import $Restore
     Write-Host "Restored from $Restore" -ForegroundColor Green

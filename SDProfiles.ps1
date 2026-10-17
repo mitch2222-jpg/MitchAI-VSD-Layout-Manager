@@ -228,7 +228,7 @@ if (-not @($plan | Where-Object { $_.Action -in 'add', 'switch' }).Count) { Writ
 if ($WhatIf) { Write-Host 'WhatIf - nothing written.' -ForegroundColor Yellow; return }
 if (Get-Process -Name 'StreamDeck' -ErrorAction SilentlyContinue) {
     Write-Host 'Stream Deck is running. Quit it from the system tray first - nothing changed.' -ForegroundColor Red
-    return
+    exit 2
 }
 
 # ================================================================ backup
@@ -297,7 +297,9 @@ try {
             $planFile = Join-Path $tmp 'regplan.json'
             ($regPlan | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $planFile -Encoding UTF8
             # backup already taken above
+            $global:LASTEXITCODE = 0
             & $Engine -ApplyPlan $planFile -NoBackup
+            if ($LASTEXITCODE -ne 0) { throw "SDDeck.ps1 refused the registry switch (exit $LASTEXITCODE). Folders added are listed in $manFile" }
         }
     }
 
@@ -327,3 +329,5 @@ try {
 } finally {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
+# after the finally, so the temp folder is always cleaned up first
+if (-not $pass) { exit 1 }
